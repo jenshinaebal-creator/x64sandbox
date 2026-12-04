@@ -1,0 +1,115 @@
+#pragma once
+
+#include "common/types.h"
+
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace emu {
+
+class Machine;
+class Memory;
+
+enum class ArgKind : u8 {
+    Hex,
+    Decimal,
+    Signed,
+    Bool,
+    Handle,
+    AnsiString,
+    WideString,
+    OutputAnsi,
+    OutputWide,
+    Buffer,
+    OutputBuffer,
+    Pointer,
+    Status,
+    AccessMask,
+    FileAttributes,
+    RegType,
+    SizeArg,
+    OutSize,
+    Pid,
+    Tid,
+    HResult,
+    Unknown,
+};
+
+struct ApiParam {
+    const char* name;
+    ArgKind kind;
+    int aux = -1; // for buffers: argument index holding the byte count
+};
+
+using ApiHandler = std::function<u64(Machine&, const u64*)>;
+
+struct ApiDef {
+    std::string module;
+    std::string name;
+    std::vector<ApiParam> params;
+    ApiHandler handler;
+    bool returnsNtStatus = false;
+    bool returnsBool = false;
+};
+
+struct ApiCallRecord {
+    u64 seq = 0;
+    u64 tick = 0;
+    u32 threadId = 0;
+    u64 rip = 0;
+    std::string module;
+    std::string name;
+    std::string args;
+    std::string resultText;
+    u64 result = 0;
+    bool unimplemented = false;
+};
+
+struct SyscallEntry {
+    u32 number;
+    const char* name;
+};
+
+class ApiRegistry {
+public:
+    void add(ApiDef def);
+    const ApiDef* find(const std::string& module, const std::string& name) const;
+    std::vector<std::string> modules() const;
+    const std::vector<ApiDef>& all() const { return defs_; }
+
+private:
+    std::vector<ApiDef> defs_;
+    std::map<std::string, std::map<std::string, size_t>> index_;
+};
+
+void register_kernel32(ApiRegistry& r);
+void register_ntdll(ApiRegistry& r);
+void register_advapi32(ApiRegistry& r);
+void register_user32(ApiRegistry& r);
+void register_network(ApiRegistry& r);
+void register_msvcrt(ApiRegistry& r);
+void register_shell32(ApiRegistry& r);
+void register_misc(ApiRegistry& r);
+void register_all_apis(ApiRegistry& r);
+
+const SyscallEntry* lookup_syscall(u32 number);
+u32 syscall_number(const std::string& name);
+std::string ntstatus_name(u32 status);
+
+// Guest string helpers.
+std::string read_ansi_string(Machine& m, u64 addr, size_t maxLen = 4096);
+std::string read_wide_string(Machine& m, u64 addr, size_t maxChars = 4096);
+bool write_ansi_string(Machine& m, u64 addr, const std::string& s, size_t capacity);
+bool write_wide_string(Machine& m, u64 addr, const std::string& s, size_t capacityChars);
+// std::wstring is 4-byte wchar_t on Linux; guest UTF-16 needs 2-byte units.
+bool write_utf16_units(Memory& mem, u64 addr, const std::wstring& w, size_t units);
+std::wstring utf8_to_utf16(const std::string& s);
+std::string utf16_to_utf8(const std::wstring& w);
+u64 allocate_guest(Machine& m, size_t size, bool exec = false);
+
+std::string format_api_args(Machine& m, const ApiDef& def, const u64* args);
+std::string format_unknown_args(Machine& m, const u64* args, int count = 8);
+
+} // namespace emu

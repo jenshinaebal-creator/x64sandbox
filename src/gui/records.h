@@ -1,0 +1,68 @@
+#pragma once
+
+#include <QByteArray>
+#include <QMetaType>
+#include <QString>
+#include <QStringList>
+#include <QVector>
+#include <QtGlobal>
+
+struct SnapshotData {
+    QStringList regNames;
+    QStringList regValues;
+    QString flagsText;
+    QStringList threadSummary;
+    quint64 rip = 0;
+    quint64 instructions = 0;
+    quint64 tickMs = 0;
+    int threadCount = 1;
+    bool running = false;
+    bool faulted = false;
+    bool finished = false;
+    QString error;
+};
+
+struct TraceRecord {
+    quint64 seq = 0;
+    quint64 rip = 0;
+    QString text;
+};
+
+struct ApiRecord {
+    quint64 seq = 0;
+    quint64 tick = 0;
+    int tid = 0;
+    QString module;
+    QString name;
+    QString args;
+    QString result;
+    bool unimplemented = false;
+};
+
+struct StringRecord {
+    quint64 addr = 0;
+    QString text;
+    bool wide = false;
+};
+
+struct FileEntry {
+    QString path;
+    quint64 size = 0;
+    bool isDir = false;
+};
+
+struct MemoryRegionInfo {
+    quint64 base = 0;
+    quint64 size = 0;
+};
+
+Q_DECLARE_METATYPE(SnapshotData)
+Q_DECLARE_METATYPE(TraceRecord)
+Q_DECLARE_METATYPE(QVector<TraceRecord>)
+Q_DECLARE_METATYPE(ApiRecord)
+Q_DECLARE_METATYPE(QVector<ApiRecord>)
+Q_DECLARE_METATYPE(StringRecord)
+Q_DECLARE_METATYPE(QVector<StringRecord>)
+Q_DECLARE_METATYPE(FileEntry)
+Q_DECLARE_METATYPE(QVector<FileEntry>)
+Q_DECLARE_METATYPE(QVector<MemoryRegionInfo>)

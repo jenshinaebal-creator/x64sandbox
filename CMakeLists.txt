@@ -1,0 +1,51 @@
+cmake_minimum_required(VERSION 3.20)
+project(x64sandbox LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
+set(CMAKE_AUTOUIC ON)
+
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+
+find_package(Qt6 REQUIRED COMPONENTS Widgets Network)
+find_package(Threads REQUIRED)
+
+add_executable(x64sandbox
+    src/main.cpp
+    src/common/memory.cpp
+    src/cpu/cpu.cpp
+    src/cpu/cpu_sse.cpp
+    src/pe/pe_loader.cpp
+    src/runtime/environment.cpp
+    src/runtime/api.cpp
+    src/runtime/api_handlers.cpp
+    src/runtime/api_handlers2.cpp
+    src/runtime/anti_vm.cpp
+    src/runtime/machine.cpp
+    src/gui/mainwindow.cpp
+    src/gui/machine_worker.cpp
+    src/gui/disasm_tab.cpp
+    src/gui/registers_tab.cpp
+    src/gui/strings_tab.cpp
+    src/gui/memdump_tab.cpp
+    src/gui/files_tab.cpp
+    src/gui/apicalls_tab.cpp
+    src/gui/hexview.cpp
+    src/gui/console_tab.cpp
+    src/mcp/mcp_server.cpp
+)
+
+target_include_directories(x64sandbox PRIVATE src)
+target_link_libraries(x64sandbox PRIVATE Qt6::Widgets Qt6::Network Threads::Threads)
+
+if(MSVC)
+    target_compile_options(x64sandbox PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(x64sandbox PRIVATE -Wall -Wextra -Wno-unused-parameter -fno-exceptions)
+endif()
+
+install(TARGETS x64sandbox RUNTIME DESTINATION bin)

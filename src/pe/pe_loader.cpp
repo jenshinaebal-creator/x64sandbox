@@ -1,0 +1,485 @@
+#include "pe/pe.h"
+
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <map>
+
+namespace emu {
+
+namespace {
+
+template <typename T> bool rd(const std::vector<u8>& d, size_t off, T& v)
+{
+    if (off + sizeof(T) > d.size()) return false;
+    std::memcpy(&v, d.data() + off, sizeof(T));
+    return true;
+}
+
+struct DosHeader {
+    u16 e_magic;
+};
+
+struct CoffHeader {
+    u16 machine;
+    u16 numberOfSections;
+    u32 timestamp;
+    u32 pointerToSymbolTable;
+    u32 numberOfSymbols;
+    u16 sizeOfOptionalHeader;
+    u16 characteristics;
+};
+
+struct DataDir {
+    u32 virtualAddress;
+    u32 size;
+};
+
+struct OptHeader64 {
+    u16 magic;
+    u8  majorLinkerVersion;
+    u8  minorLinkerVersion;
+    u32 sizeOfCode;
+    u32 sizeOfInitializedData;
+    u32 sizeOfUninitializedData;
+    u32 addressOfEntryPoint;
+    u32 baseOfCode;
+    u64 imageBase;
+    u32 sectionAlignment;
+    u32 fileAlignment;
+    u16 osMajor;
+    u16 osMinor;
+    u16 imageMajor;
+    u16 imageMinor;
+    u16 subsystemMajor;
+    u16 subsystemMinor;
+    u32 win32VersionValue;
+    u32 sizeOfImage;
+    u32 sizeOfHeaders;
+    u32 checksum;
+    u16 subsystem;
+    u16 dllCharacteristics;
+    u64 sizeOfStackReserve;
+    u64 sizeOfStackCommit;
+    u64 sizeOfHeapReserve;
+    u64 sizeOfHeapCommit;
+    u32 loaderFlags;
+    u32 numberOfRvaAndSizes;
+    DataDir directories[16];
+};
+
+constexpr u32 DIR_EXPORT = 0;
+constexpr u32 DIR_IMPORT = 1;
+constexpr u32 DIR_BASERELOC = 5;
+constexpr u32 DIR_TLS = 9;
+constexpr u32 DIR_DELAY_IMPORT = 13;
+
+} // namespace
+
+const PeSection* PeImage::sectionForRva(u32 rva) const
+{
+    for (auto& s : sections) {
+        u32 span = std::max(s.virtualSize, s.rawSize);
+        if (rva >= s.rva && rva < s.rva + span) return &s;
+    }
+    return nullptr;
+}
+
+bool PeImage::rvaToOffset(u32 rva, u32& offset) const
+{
+    if (rva < sizeOfHeaders) { offset = rva; return true; }
+    for (auto& s : sections) {
+        u32 span = std::max(s.virtualSize, s.rawSize);
+        if (rva >= s.rva && rva < s.rva + span) {
+            u32 delta = rva - s.rva;
+            if (delta >= s.rawSize) return false;
+            offset = s.rawPtr + delta;
+            return offset < data.size();
+        }
+    }
+    return false;
+}
+
+bool PeLoader::parseFile(const std::string& path, PeImage& out, std::string& err)
+{
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { err = "cannot open file"; return false; }
+    f.seekg(0, std::ios::end);
+    std::streamoff sz = f.tellg();
+    if (sz <= 0 || sz > (std::streamoff)(256u * 1024u * 1024u)) {
+        err = "invalid file size";
+        return false;
+    }
+    f.seekg(0, std::ios::beg);
+    std::vector<u8> buf((size_t)sz);
+    f.read((char*)buf.data(), sz);
+    if (!f) { err = "read failed"; return false; }
+    return parseBuffer(std::move(buf), path, out, err);
+}
+
+bool PeLoader::parseBuffer(std::vector<u8> data, const std::string& name,
+                           PeImage& out, std::string& err)
+{
+    out = PeImage{};
+    out.data = std::move(data);
+    out.path = name;
+    const auto& d = out.data;
+
+    DosHeader dos{};
+    if (!rd(d, 0, dos) || dos.e_magic != 0x5A4D) { err = "missing MZ header"; return false; }
+    u32 e_lfanew = 0;
+    if (!rd(d, 0x3C, e_lfanew)) { err = "truncated DOS header"; return false; }
+    if (e_lfanew == 0 || e_lfanew > d.size()) { err = "bad e_lfanew"; return false; }
+
+    u32 peSig = 0;
+    if (!rd(d, e_lfanew, peSig) || peSig != 0x00004550) { err = "missing PE signature"; return false; }
+
+    CoffHeader coff{};
+    size_t coffOff = (size_t)e_lfanew + 4;
+    if (!rd(d, coffOff, coff) || coff.numberOfSections == 0 || coff.numberOfSections > 96) {
+        err = "bad COFF header";
+        return false;
+    }
+    out.machine = coff.machine;
+    out.timestamp = coff.timestamp;
+    out.isDll = (coff.characteristics & 0x2000) != 0;
+
+    size_t optOff = coffOff + 20;
+    u16 magic = 0;
+    if (!rd(d, optOff, magic)) { err = "missing optional header"; return false; }
+    if (magic != 0x20B) {
+        err = magic == 0x10B ? "32-bit PE images are not supported" : "bad optional header magic";
+        return false;
+    }
+
+    OptHeader64 opt{};
+    if (!rd(d, optOff, opt)) { err = "truncated optional header"; return false; }
+    out.is64 = true;
+    out.preferredBase = opt.imageBase;
+    out.entryPointRva = opt.addressOfEntryPoint;
+    out.sizeOfImage = opt.sizeOfImage;
+    out.sizeOfHeaders = opt.sizeOfHeaders;
+    out.subsystem = opt.subsystem;
+    out.dllCharacteristics = opt.dllCharacteristics;
+    out.checksum = opt.checksum;
+
+    if (out.sizeOfImage == 0 || out.sizeOfImage > 0x40000000) {
+        err = "implausible SizeOfImage";
+        return false;
+    }
+    if (out.sizeOfHeaders > d.size()) { err = "SizeOfHeaders exceeds file"; return false; }
+
+    size_t secOff = optOff + coff.sizeOfOptionalHeader;
+    for (u16 i = 0; i < coff.numberOfSections; i++) {
+        size_t o = secOff + i * 40;
+        if (o + 40 > d.size()) { err = "truncated section table"; return false; }
+        PeSection s;
+        char nm[9] = {};
+        std::memcpy(nm, d.data() + o, 8);
+        s.name = nm;
+        std::memcpy(&s.virtualSize, d.data() + o + 8, 4);
+        std::memcpy(&s.rva, d.data() + o + 12, 4);
+        std::memcpy(&s.rawSize, d.data() + o + 16, 4);
+        std::memcpy(&s.rawPtr, d.data() + o + 20, 4);
+        std::memcpy(&s.characteristics, d.data() + o + 36, 4);
+        out.sections.push_back(s);
+    }
+
+    // Imports
+    auto readRvaString = [&](u32 rva, std::string& s) -> bool {
+        u32 off = 0;
+        if (!out.rvaToOffset(rva, off)) return false;
+        s.clear();
+        for (size_t i = off; i < d.size() && s.size() < 512; i++) {
+            if (d[i] == 0) return true;
+            s.push_back((char)d[i]);
+        }
+        return false;
+    };
+
+    if (opt.numberOfRvaAndSizes > DIR_IMPORT && opt.directories[DIR_IMPORT].virtualAddress) {
+        u32 off = 0;
+        if (out.rvaToOffset(opt.directories[DIR_IMPORT].virtualAddress, off)) {
+            for (int i = 0; i < 512; i++) {
+                size_t o = off + (size_t)i * 20;
+                u32 oft = 0, ts = 0, fc = 0, nameRva = 0, ft = 0;
+                if (!rd(d, o, oft) || !rd(d, o + 4, ts) || !rd(d, o + 8, fc) ||
+                    !rd(d, o + 12, nameRva) || !rd(d, o + 16, ft))
+                    break;
+                if (nameRva == 0) break;
+                std::string mod;
+                if (!readRvaString(nameRva, mod)) break;
+                u32 thunkRva = oft ? oft : ft;
+                u32 thunkOff = 0;
+                if (!out.rvaToOffset(thunkRva, thunkOff)) continue;
+                for (int j = 0; j < 65536; j++) {
+                    u64 val = 0;
+                    if (!rd(d, thunkOff + (size_t)j * 8, val)) break;
+                    if (val == 0) break;
+                    PeImport imp;
+                    imp.module = mod;
+                    imp.iatRva = ft + (u32)j * 8;
+                    if (val & (1ull << 63)) {
+                        imp.ordinal = (u16)(val & 0xFFFF);
+                    } else {
+                        u32 hintRva = (u32)(val & 0x7FFFFFFF);
+                        u32 hnOff = 0;
+                        if (out.rvaToOffset(hintRva, hnOff) && hnOff + 2 < d.size()) {
+                            const char* p = (const char*)d.data() + hnOff + 2;
+                            imp.name = std::string(p, strnlen(p, 512));
+                        }
+                    }
+                    out.imports.push_back(std::move(imp));
+                }
+            }
+        }
+    }
+
+    // Delay imports
+    if (opt.numberOfRvaAndSizes > DIR_DELAY_IMPORT && opt.directories[DIR_DELAY_IMPORT].virtualAddress) {
+        u32 off = 0;
+        if (out.rvaToOffset(opt.directories[DIR_DELAY_IMPORT].virtualAddress, off)) {
+            for (int i = 0; i < 256; i++) {
+                size_t o = off + (size_t)i * 32;
+                u32 attrs = 0, nameRva = 0, hmod = 0, iat = 0, intRva = 0;
+                if (!rd(d, o, attrs) || !rd(d, o + 4, nameRva) || !rd(d, o + 8, hmod) ||
+                    !rd(d, o + 12, iat) || !rd(d, o + 16, intRva))
+                    break;
+                if (nameRva == 0) break;
+                if (!(attrs & 1)) { /* old-style VA descriptors are not supported */ continue; }
+                std::string mod;
+                if (!readRvaString(nameRva, mod)) break;
+                u32 thunkRva = intRva ? intRva : iat;
+                u32 thunkOff = 0;
+                if (!out.rvaToOffset(thunkRva, thunkOff)) continue;
+                for (int j = 0; j < 65536; j++) {
+                    u64 val = 0;
+                    if (!rd(d, thunkOff + (size_t)j * 8, val)) break;
+                    if (val == 0) break;
+                    PeImport imp;
+                    imp.module = mod;
+                    imp.iatRva = iat + (u32)j * 8;
+                    if (val & (1ull << 63)) {
+                        imp.ordinal = (u16)(val & 0xFFFF);
+                    } else {
+                        u32 hintRva = (u32)(val & 0x7FFFFFFF);
+                        u32 hnOff = 0;
+                        if (out.rvaToOffset(hintRva, hnOff) && hnOff + 2 < d.size()) {
+                            const char* p = (const char*)d.data() + hnOff + 2;
+                            imp.name = std::string(p, strnlen(p, 512));
+                        }
+                    }
+                    out.imports.push_back(std::move(imp));
+                }
+            }
+        }
+    }
+
+    // Exports
+    if (opt.numberOfRvaAndSizes > DIR_EXPORT && opt.directories[DIR_EXPORT].virtualAddress) {
+        u32 off = 0;
+        if (out.rvaToOffset(opt.directories[DIR_EXPORT].virtualAddress, off) && off + 40 <= d.size()) {
+            u32 nameRva = 0, baseOrd = 0, numFuncs = 0, numNames = 0, funcsRva = 0, namesRva = 0, ordsRva = 0;
+            std::memcpy(&nameRva, d.data() + off + 12, 4);
+            std::memcpy(&baseOrd, d.data() + off + 16, 4);
+            std::memcpy(&numFuncs, d.data() + off + 20, 4);
+            std::memcpy(&numNames, d.data() + off + 24, 4);
+            std::memcpy(&funcsRva, d.data() + off + 28, 4);
+            std::memcpy(&namesRva, d.data() + off + 32, 4);
+            std::memcpy(&ordsRva, d.data() + off + 36, 4);
+            u32 funcsOff = 0, namesOff = 0, ordsOff = 0;
+            if (numFuncs < 65536 && numNames < 65536 &&
+                out.rvaToOffset(funcsRva, funcsOff) &&
+                out.rvaToOffset(namesRva, namesOff) &&
+                out.rvaToOffset(ordsRva, ordsOff)) {
+                for (u32 i = 0; i < numNames; i++) {
+                    u32 nrva = 0;
+                    u16 ord = 0;
+                    if (!rd(d, namesOff + (size_t)i * 4, nrva)) break;
+                    if (!rd(d, ordsOff + (size_t)i * 2, ord)) break;
+                    if (ord >= numFuncs) continue;
+                    u32 frva = 0;
+                    if (!rd(d, funcsOff + (size_t)ord * 4, frva)) continue;
+                    PeExport ex;
+                    ex.ordinal = (u32)(baseOrd + ord);
+                    ex.rva = frva;
+                    if (frva >= opt.directories[DIR_EXPORT].virtualAddress &&
+                        frva < opt.directories[DIR_EXPORT].virtualAddress + opt.directories[DIR_EXPORT].size) {
+                        ex.forwarded = true;
+                        readRvaString(frva, ex.forward);
+                    }
+                    std::string nm;
+                    if (readRvaString(nrva, nm)) ex.name = nm;
+                    out.exports.push_back(std::move(ex));
+                }
+                for (u32 i = 0; i < numFuncs; i++) {
+                    u32 frva = 0;
+                    if (!rd(d, funcsOff + (size_t)i * 4, frva)) break;
+                    if (frva == 0) continue;
+                    bool named = false;
+                    for (auto& e : out.exports)
+                        if (e.ordinal == baseOrd + i && !e.name.empty()) { named = true; break; }
+                    if (!named) {
+                        PeExport ex;
+                        ex.ordinal = baseOrd + i;
+                        ex.rva = frva;
+                        out.exports.push_back(std::move(ex));
+                    }
+                }
+            }
+        }
+    }
+
+    // TLS directory
+    if (opt.numberOfRvaAndSizes > DIR_TLS && opt.directories[DIR_TLS].virtualAddress) {
+        out.tlsDirectoryRva = opt.directories[DIR_TLS].virtualAddress;
+    }
+
+    out.hasRelocations = opt.numberOfRvaAndSizes > DIR_BASERELOC &&
+                         opt.directories[DIR_BASERELOC].virtualAddress != 0;
+    return true;
+}
+
+bool PeLoader::mapImage(Memory& mem, PeImage& img, const ImportResolver& resolver,
+                        std::string& err)
+{
+    u64 base = img.preferredBase;
+    bool ok = mem.alloc_at(base, img.sizeOfImage, PERM_RW);
+    if (!ok) {
+        auto alt = mem.alloc(img.sizeOfImage, 0x0000000001000000ull, 0x00007FF000000000ull, PERM_RW);
+        if (!alt) { err = "out of guest address space"; return false; }
+        base = *alt;
+    }
+    img.imageBase = base;
+
+    // Headers
+    u32 headerBytes = (u32)std::min<size_t>(img.sizeOfHeaders, img.data.size());
+    if (headerBytes) mem.write(base, img.data.data(), headerBytes);
+    if (img.sizeOfHeaders < img.sizeOfImage)
+        mem.map(base + img.sizeOfHeaders, img.sizeOfImage - img.sizeOfHeaders, PERM_RW);
+    // zero-fill remainder of headers
+    if (img.sizeOfHeaders > headerBytes)
+        mem.zero(base + headerBytes, img.sizeOfHeaders - headerBytes);
+
+    for (auto& s : img.sections) {
+        // Keep the whole image writable while relocations and IAT entries are
+        // applied; final protections are restored below.
+        u8 perm = PERM_RW;
+        mem.map(base + s.rva, std::max(s.virtualSize, 1u), perm);
+        u32 copy = std::min(s.rawSize, s.virtualSize ? s.virtualSize : s.rawSize);
+        copy = std::min(copy, (u32)(img.data.size() > s.rawPtr ? img.data.size() - s.rawPtr : 0));
+        if (copy && s.rawPtr + copy <= img.data.size())
+            mem.write(base + s.rva, img.data.data() + s.rawPtr, copy);
+    }
+
+    // Section mapping zeroes any page it touches. The PE header often shares
+    // the first page with an early section, so restore it after mapping.
+    if (headerBytes) mem.write(base, img.data.data(), headerBytes);
+
+    // Base relocations
+    s64 delta = (s64)base - (s64)img.preferredBase;
+    if (delta != 0) {
+        if (!img.hasRelocations) {
+            err = "image requires relocation but has no relocation directory";
+            return false;
+        }
+        u32 relRva = 0;
+        // Find the base relocation directory again from the header bytes.
+        size_t optOff = img.data[0x3C] + 4 + 20;
+        u32 dirRva = 0, dirSize = 0;
+        if (optOff + 112 + 5 * 8 + 8 <= img.data.size()) {
+            std::memcpy(&dirRva, img.data.data() + optOff + 112 + 5 * 8, 4);
+            std::memcpy(&dirSize, img.data.data() + optOff + 112 + 5 * 8 + 4, 4);
+        }
+        (void)relRva;
+        (void)dirSize;
+        if (dirRva) {
+            u32 off = 0;
+            if (img.rvaToOffset(dirRva, off)) {
+                size_t pos = off;
+                while (pos + 8 <= img.data.size()) {
+                    u32 pageRva = 0, blockSize = 0;
+                    std::memcpy(&pageRva, img.data.data() + pos, 4);
+                    std::memcpy(&blockSize, img.data.data() + pos + 4, 4);
+                    if (blockSize < 8 || pos + blockSize > img.data.size()) break;
+                    u32 count = (blockSize - 8) / 2;
+                    for (u32 i = 0; i < count; i++) {
+                        u16 entry = 0;
+                        std::memcpy(&entry, img.data.data() + pos + 8 + i * 2, 2);
+                        u32 type = entry >> 12;
+                        u32 ofs = entry & 0xFFF;
+                        u64 target = base + pageRva + ofs;
+                        if (type == 0) continue;
+                        if (type == 10) {
+                            u64 v = 0;
+                            if (!mem.read(target, v)) continue;
+                            v += (u64)delta;
+                            mem.write(target, v);
+                        } else if (type == 3) {
+                            u32 v = 0;
+                            if (!mem.read(target, v)) continue;
+                            v += (u32)delta;
+                            mem.write(target, (u16)(v + 0x8000));
+                        } else if (type == 1 || type == 2) {
+                            u32 v = 0;
+                            if (!mem.read(target, v)) continue;
+                            v += (u32)delta;
+                            mem.write(target, v);
+                        }
+                    }
+                    pos += blockSize;
+                }
+            }
+        }
+    }
+
+    // Imports
+    for (auto& imp : img.imports) {
+        u64 stub = resolver(imp.module, imp.name, imp.ordinal);
+        if (!mem.write(base + imp.iatRva, stub)) {
+            err = "failed to write IAT entry";
+            return false;
+        }
+    }
+
+    // TLS callbacks
+    img.tlsCallbacks.clear();
+    if (img.tlsDirectoryRva && img.tlsDirectoryRva + 24 <= img.sizeOfImage) {
+        u64 cbVa = 0;
+        if (mem.read(base + img.tlsDirectoryRva + 24, cbVa) && cbVa) {
+            for (int i = 0; i < 256; i++) {
+                u64 cb = 0;
+                if (!mem.read(cbVa + i * 8ull, cb)) break;
+                if (cb == 0) break;
+                img.tlsCallbacks.push_back(cb);
+            }
+        }
+    }
+
+    // Restore section protections (imports/relocs touched RW pages).
+    for (auto& s : img.sections) {
+        u8 perm = 0;
+        if (s.characteristics & 0x40000000) perm |= PERM_READ;
+        if (s.characteristics & 0x80000000) perm |= PERM_WRITE;
+        if (s.characteristics & 0x20000000) perm |= PERM_EXEC;
+        if (!perm) perm = PERM_READ;
+        mem.protect(base + s.rva, std::max(s.virtualSize, 1u), perm);
+    }
+    if (img.sizeOfHeaders)
+        mem.protect(base, img.sizeOfHeaders, PERM_READ);
+    return true;
+}
+
+const PeExport* PeLoader::findExport(const PeImage& img, const std::string& name, u16 ordinal)
+{
+    for (auto& e : img.exports) {
+        if (!name.empty() && e.name == name) return &e;
+    }
+    if (name.empty()) {
+        for (auto& e : img.exports)
+            if (e.ordinal == ordinal) return &e;
+    }
+    return nullptr;
+}
+
+} // namespace emu

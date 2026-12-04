@@ -1,0 +1,243 @@
+# x64 Sandbox
+
+A Windows x64 user-mode emulator and malware analysis bench for Linux. It loads
+PE32+ executables, builds a Windows-like process environment (PEB/TEB, KUSER
+shared data, registry, virtual filesystem), executes the sample instruction by
+instruction on a software x86-64 CPU, and exposes the whole machine through a
+Qt GUI.
+
+The goal is debugging malware in a contained environment, not perfect Windows
+compatibility. Everything runs inside the emulator; the guest never gains
+access to the host filesystem, network, or host processes.
+
+## Build
+
+Requirements:
+
+- CMake 3.20+
+- A C++20 compiler (GCC 12+ or Clang 15+)
+- Qt 6 Widgets and Network
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build -j$(nproc)
+./build/x64sandbox
+```
+
+Linux x64 only for now: the x87 `fld tbyte`/`fstp tbyte` path relies on the
+host's 80-bit `long double` layout.
+
+## Usage
+
+Open a `.exe` with **Open sample** (`Ctrl+O`), then **Run** (`F5`) or **Step**
+(`F10`).
+
+Command line:
+
+```bash
+./build/x64sandbox sample.exe
+./build/x64sandbox sample.exe --run
+./build/x64sandbox --headless sample.exe     # terminal run + API log
+./build/x64sandbox sample.exe --net-response payload.bin --run
+
+./build/x64sandbox sample.exe --tab 5 --screenshot out.png   # QA helper
+```
+
+## GUI
+
+- **Disassembly** — live trace of executed instructions with RIP and mnemonic.
+- **Registers** — GP registers, RIP, RFLAGS, GS/FS bases, MXCSR and XMM values.
+- **Strings** — ASCII and UTF-16 strings currently mapped in guest memory,
+  refreshed while the sample runs.
+- **Memory Dump** — dumps every mapped guest page to a `.bin` image and writes
+  a `.json` region index next to it; includes a hex viewer.
+- **Files** — the virtual sandbox filesystem. Create, edit and delete files as
+  the sample sees them (`C:\Users\david\Desktop`, `C:\Windows\System32`, ...).
+- **API Calls** — every intercepted Win32/NT call with plaintext arguments
+  (strings resolved, handles described, buffers shown as hex + ASCII plus a
+  quoted plaintext string when the buffer contains one) and the return value.
+  Unimplemented imports are visibly marked.
+- **Console** — timestamped runtime log: sample loading, mapped image details,
+  execution state, faults, sandbox file operations, unimplemented API warnings
+  and MCP activity.
+
+## What is emulated
+
+### CPU
+
+- x86-64 legacy, REX, `0F`, `0F 38` and `0F 3A` instruction maps.
+- Integer ALU, shifts, bit operations, string operations, x87 basics,
+  SSE/SSE2/SSSE3/SSE4 subset (moves, scalar/packed float math, integer SIMD,
+  `pshufb`, `palignr`, AES is not implemented).
+- Control flow, `syscall`, `cpuid`, `rdtsc`, `rdtscp`, fences, system
+  registers, `sidt/sgdt`, `int 0x2e`.
+- `AVX/VEX` is **not** implemented; the emulator stops cleanly on the first VEX
+  instruction instead of mis-executing.
+
+### PE
+
+- PE32+ (x64) parsing, sections, base relocations (DIR64/HIGHLOW/HIGH),
+  imports by name/ordinal, delay imports, exports, TLS callbacks.
+- Images are mapped at their preferred base, or relocated if occupied.
+- TLS callbacks run before the entry point.
+- `LoadLibrary` can map dropped DLLs; `GetProcAddress` resolves real exports,
+  forwarded exports and API shims.
+
+### Windows environment
+
+- PEB, per-thread TEB, PEB_LDR_DATA module lists, RTL_USER_PROCESS_PARAMETERS
+  (image path, command line, current directory, environment block).
+- KUSER_SHARED_DATA at `0x7FFE0000` with ticking time fields.
+- Virtual filesystem with a seeded Windows tree and a mutable registry.
+- Kernel32/KernelBase/NTDLL/ADVAPI32/USER32/WS2_32/WININET/WINHTTP/SHELL32/
+  MSVCRT/UCRT/PSAPI/BCRYPT/IPHLPAPI, and more.
+- Guest threads with per-thread stacks and TEBs, cooperative scheduling,
+  `CreateThread`, `NtCreateThreadEx`, `WaitForSingleObject` (thread wait runs
+  the target thread to completion).
+- Virtual time: `GetTickCount(64)`, `QueryPerformanceCounter`,
+  `GetSystemTimeAsFileTime`, `NtQuerySystemTime`, `Sleep`, `NtDelayExecution`
+  all derive from one virtual TSC.
+
+### MCP daemon
+
+The GUI hosts an MCP (Model Context Protocol) daemon on loopback:
+
+```
+http://127.0.0.1:8765/mcp
+```
+
+Change the port with `--mcp-port N` or `X64SANDBOX_MCP_PORT=N`; disable it with
+`--no-mcp` or `X64SANDBOX_NO_MCP=1`. The server speaks JSON-RPC 2.0 over
+Streamable HTTP (`POST /mcp`) and also supports MCP stdio mode for clients that
+spawn their servers:
+
+```bash
+./build/x64sandbox --mcp-stdio
+```
+
+A typical client entry (Claude Desktop, Cursor, etc.):
+
+```json
+{
+  "mcpServers": {
+    "x64sandbox": {
+      "command": "/absolute/path/to/build/x64sandbox",
+      "args": ["--mcp-stdio"]
+    }
+  }
+}
+```
+
+Tools exposed to the model: `load_sample`, `state`, `registers`, `run`,
+`pause`, `step`, `run_until`, `read_memory`, `write_memory`, `memory_map`,
+`modules`, `strings`, `api_calls`, `disassembly`, `list_files`, `read_file`,
+`write_file`, `delete_file`, `dump_memory`, `set_register`, `allocate_memory`,
+`protect_memory`, `create_thread`, `console_log`. Reads and writes go through
+the same worker thread as the GUI, so the model drives the live sandbox.
+
+Quick check with curl:
+
+```bash
+curl -s -X POST http://127.0.0.1:8765/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+The daemon is loopback-only and has no authentication; keep it bound to a
+trusted desktop.
+
+### Replaying a captured C2 response
+
+Download-and-execute samples often treat the socket reply as raw shellcode.
+Drop the captured response into the virtual filesystem and `recv` serves it
+byte for byte:
+
+- GUI: create `C:\sandbox\net_response.bin` in the **Files** tab.
+- CLI: `--net-response <host-file>` arms it before the sample runs.
+- MCP: `write_file` with `{"path":"C:\\sandbox\\net_response.bin","base64":"..."}`.
+
+Without that file, `recv` returns a benign `HTTP/1.1 200 OK` with an empty body;
+the stager will jump into those header bytes and fault in the payload buffer.
+
+### Anti-VM / anti-debug surface
+
+- CPUID presents a Coffee Lake i7-9700K, hides the hypervisor bit, returns
+  zeroes for `0x40000000-0x400000FF`, and reports invariant TSC.
+- `RDTSC`/`RDTSCP` return a monotonic virtual TSC; `QueryPerformanceCounter`
+  is consistent with it (10 MHz), so timing-delta sandbox checks stay small.
+- `SIDT`/`SGDT` report plausible kernel addresses, not QEMU/VMware ranges.
+- `IN`/`OUT` do not expose a VMware backdoor.
+- PEB `BeingDebugged = 0`, `NtGlobalFlag = 0`, heap `Flags/ForceFlags` are
+  normal, debug object/port queries return "no debugger".
+- `IsDebuggerPresent`, `CheckRemoteDebuggerPresent`, thread-hide,
+  `NtQueryInformationProcess` debug classes, `NtQueryObject` type names and
+  `SystemKernelDebuggerInformation` are handled.
+- SMBIOS via `GetSystemFirmwareTable("RSMB")` returns ASUS/Intel/Samsung
+  hardware with 16 GB RAM, an i7-9700K and a 500 GB SSD.
+- Registry reports Windows 10 Pro 22H2 (19045), Disk Enum entries, BIOS and
+  baseboard strings. No VMware/VirtualBox artifacts are seeded.
+- MAC address (Intel OUI `3C:97:0E`), volume serial, computer/user names,
+  processor count, memory size and system metrics are consistent.
+- `GetAdaptersInfo` reports one Intel Ethernet adapter on `192.168.1.42`.
+
+Anti-VM is best-effort. A sample that compares exact build-specific syscall
+numbers, parses ACPI tables, or hashes `ntdll.dll` will still notice the
+difference. Fake system modules only expose a small MZ header and the stubs
+that are actually used.
+
+## Memory dump format
+
+```
+"X64SBX01"       8 bytes
+region_count     u64
+regions[]        { u64 base, u64 size } * region_count
+pages            contiguous 4 KiB pages for each region, in region order
+```
+
+A sidecar `<dump>.json` records the same region table. Load it in Ghidra/IDA
+with the datablock offsets, or use the JSON to rebuild a sparse image.
+
+## Layout
+
+```
+src/common/       types, sparse paged memory, dump writer
+src/cpu/          decoder/interpreter, SSE map, flags, x87 subset
+src/pe/           PE32+ parser, mapper, imports/exports/relocations/TLS
+src/runtime/      virtual environment, API registry/handlers, anti-VM,
+                  machine (PEB/TEB, threads, time, stubs, syscalls)
+src/mcp/          MCP JSON-RPC protocol + Streamable HTTP daemon
+src/gui/          Qt6 Widgets UI, worker thread, console and analysis tabs
+samples/          small test programs built with mingw-w64
+```
+
+## Known limits
+
+- No AVX/VEX, no AES-NI/VAES, no x87 transcendental edge cases.
+- No real SEH unwinding; `__C_specific_handler` is a stub. C++ exceptions in
+  guest code are not unwound.
+- No kernel, no driver emulation, no real network. TCP connect/send/recv are
+  simulated; `recv` answers with a canned HTTP response unless a payload is
+  replayed from `C:\sandbox\net_response.bin` (see below).
+- Child processes created with `CreateProcess` are recorded but not executed.
+- `NtCreateSection`/`NtMapViewOfSection` and process hollowing are not
+  implemented yet.
+- The syscall table targets Windows 10 22H2 numbers for common calls; unknown
+  call numbers are logged as unimplemented. Dynamically resolved syscalls from
+  the emulated `ntdll` stubs are self-consistent.
+- API coverage is broad but not exhaustive; unknown imports are logged with
+  their arguments and return zero.
+
+## Samples
+
+`samples/build.sh` builds the test programs with `x86_64-w64-mingw32-gcc`:
+
+- `hello.exe` — MessageBox, file drop, exit code.
+- `complex.exe` — C++ strings/vectors, registry, timing, file write.
+- `threads.exe` — worker thread, `WaitForSingleObject`, exit code.
+- `sse.exe` — SSE/x87 arithmetic and float formatting.
+- `fmt.c` — guest CRT sprintf/snprintf formatting.
+- `decrypt.c` — runtime-decrypted strings in API arguments.
+- `mapping.c` — CreateFileMapping + MapViewOfFile.
+- `net.c` — Winsock connect/send/recv with a canned HTTP response.
+- `anti_vm.exe` — CPUID, RDTSC delta, debugger checks, SMBIOS, registry,
+  adapter list, and a summary message box.

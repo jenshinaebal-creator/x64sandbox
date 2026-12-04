@@ -1,0 +1,196 @@
+#include "gui/records.h"
+#include "gui/mainwindow.h"
+#include "gui/machine_worker.h"
+#include "mcp/mcp_server.h"
+#include "runtime/machine.h"
+
+#include <QApplication>
+#include <QCoreApplication>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSocketNotifier>
+#include <QMetaType>
+#include <QTimer>
+
+#include <cstdio>
+#include <cstring>
+#include <memory>
+
+#include <unistd.h>
+
+static int runHeadless(const QString& path, const QString& netResponse = {})
+{
+    emu::Machine machine;
+    std::string err;
+    if (!machine.load(path.toStdString(), err)) {
+        std::fprintf(stderr, "load failed: %s\n", err.c_str());
+        return 1;
+    }
+    if (!netResponse.isEmpty()) {
+        QFile f(netResponse);
+        if (!f.open(QIODevice::ReadOnly)) {
+            std::fprintf(stderr, "cannot read network response: %s\n",
+                         netResponse.toLocal8Bit().constData());
+        } else {
+            QByteArray data = f.readAll();
+            std::vector<emu::u8> bytes((const emu::u8*)data.constData(),
+                                       (const emu::u8*)data.constData() + data.size());
+            machine.env().writeFile("C:\\sandbox\\net_response.bin", bytes);
+        }
+    }
+    std::printf("image base 0x%llx entry 0x%llx peb 0x%llx\n",
+                (unsigned long long)machine.imageBase(),
+                (unsigned long long)machine.entryPoint(),
+                (unsigned long long)machine.peb());
+    for (int i = 0; i < 800 && !machine.faulted() && !machine.finished(); i++)
+        machine.runSlice(500000);
+    std::printf("finished=%d faulted=%d exit=%u instructions=%llu error=%s\n",
+                (int)machine.finished(), (int)machine.faulted(),
+                machine.exitCode(),
+                (unsigned long long)machine.cpu().instructions(),
+                machine.error().c_str());
+    if (machine.faulted()) {
+        auto trace = machine.takeTrace();
+        size_t start = trace.size() > 16 ? trace.size() - 16 : 0;
+        for (size_t i = start; i < trace.size(); i++)
+            std::fprintf(stderr, "  0x%llx  %s\n",
+                         (unsigned long long)trace[i].rip, trace[i].text.c_str());
+    }
+    auto calls = machine.takeApiCalls();
+    for (auto& c : calls)
+        std::printf("%-8s %-28s %s -> %s\n", c.module.c_str(), c.name.c_str(),
+                    c.args.c_str(), c.resultText.c_str());
+    return machine.faulted() ? 1 : 0;
+}
+
+
+static void traceLog(const QString& level, const QString& text)
+{
+    std::fprintf(stderr, "[mcp:%s] %s\n", level.toUtf8().constData(),
+                 text.toUtf8().constData());
+}
+
+static int runMcpStdio(QCoreApplication& app)
+{
+    EmulatorWorker worker;
+    QObject::connect(&worker, &EmulatorWorker::logMessage, traceLog);
+    worker.initialize();
+
+    QByteArray buffer;
+    QSocketNotifier notifier(STDIN_FILENO, QSocketNotifier::Read);
+    QObject::connect(&notifier, &QSocketNotifier::activated, [&] {
+        char tmp[65536];
+        ssize_t n = ::read(STDIN_FILENO, tmp, sizeof(tmp));
+        if (n <= 0) {
+            QCoreApplication::quit();
+            return;
+        }
+        buffer.append(tmp, (int)n);
+        for (;;) {
+            int nl = buffer.indexOf('\n');
+            if (nl < 0) break;
+            QByteArray line = buffer.left(nl).trimmed();
+            buffer.remove(0, nl + 1);
+            if (line.isEmpty()) continue;
+            QJsonParseError pe{};
+            QJsonDocument doc = QJsonDocument::fromJson(line, &pe);
+            if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
+                QJsonObject err{{"jsonrpc", "2.0"},
+                                {"id", QJsonValue()},
+                                {"error", QJsonObject{{"code", -32700},
+                                                      {"message", "parse error"}}}};
+                QByteArray out = QJsonDocument(err).toJson(QJsonDocument::Compact) + "\n";
+                ::write(STDOUT_FILENO, out.constData(), (size_t)out.size());
+                continue;
+            }
+            QJsonObject response;
+            auto call = [&worker](const QString& name, const QJsonObject& args) {
+                return worker.mcpCall(name, args);
+            };
+            if (mcpHandleRpc(doc.object(), call, response)) {
+                QByteArray out = QJsonDocument(response).toJson(QJsonDocument::Compact) + "\n";
+                ::write(STDOUT_FILENO, out.constData(), (size_t)out.size());
+            }
+        }
+    });
+    return app.exec();
+}
+
+int main(int argc, char** argv)
+{
+    bool stdioMode = false;
+    for (int i = 1; i < argc; i++)
+        if (std::strcmp(argv[i], "--mcp-stdio") == 0) stdioMode = true;
+
+    if (argc >= 2 && std::strcmp(argv[1], "--headless") == 0) {
+        if (argc < 3) {
+            std::fprintf(stderr, "usage: %s --headless <sample.exe> [--net-response <file>]\n", argv[0]);
+            return 2;
+        }
+        QString netResponse;
+        for (int i = 3; i + 1 < argc; i++)
+            if (std::strcmp(argv[i], "--net-response") == 0)
+                netResponse = QString::fromLocal8Bit(argv[i + 1]);
+        return runHeadless(QString::fromLocal8Bit(argv[2]), netResponse);
+    }
+
+    if (stdioMode) {
+        QCoreApplication app(argc, argv);
+        QCoreApplication::setApplicationName("x64 Sandbox MCP");
+        qRegisterMetaType<QJsonObject>("QJsonObject");
+        return runMcpStdio(app);
+    }
+
+    QApplication app(argc, argv);
+    QApplication::setApplicationName("x64 Sandbox");
+    QApplication::setOrganizationName("x64sandbox");
+    QApplication::setStyle("Fusion");
+
+    qRegisterMetaType<QJsonObject>("QJsonObject");
+    qRegisterMetaType<SnapshotData>("SnapshotData");
+    qRegisterMetaType<TraceRecord>("TraceRecord");
+    qRegisterMetaType<QVector<TraceRecord>>("QVector<TraceRecord>");
+    qRegisterMetaType<ApiRecord>("ApiRecord");
+    qRegisterMetaType<QVector<ApiRecord>>("QVector<ApiRecord>");
+    qRegisterMetaType<StringRecord>("StringRecord");
+    qRegisterMetaType<QVector<StringRecord>>("QVector<StringRecord>");
+    qRegisterMetaType<FileEntry>("FileEntry");
+    qRegisterMetaType<QVector<FileEntry>>("QVector<FileEntry>");
+    qRegisterMetaType<MemoryRegionInfo>("MemoryRegionInfo");
+    qRegisterMetaType<QVector<MemoryRegionInfo>>("QVector<MemoryRegionInfo>");
+
+    QString sample;
+    QString screenshot;
+    QString netResponse;
+    int tabIndex = -1;
+    bool autoRun = false;
+    for (int i = 1; i < argc; i++) {
+        QString a = QString::fromLocal8Bit(argv[i]);
+        if (a == "--run") autoRun = true;
+        else if (a == "--no-mcp") qputenv("X64SANDBOX_NO_MCP", "1");
+        else if (a == "--mcp-port" && i + 1 < argc)
+            qputenv("X64SANDBOX_MCP_PORT", argv[++i]);
+        else if (a == "--screenshot" && i + 1 < argc) screenshot = QString::fromLocal8Bit(argv[++i]);
+        else if (a == "--net-response" && i + 1 < argc) netResponse = QString::fromLocal8Bit(argv[++i]);
+        else if (a == "--tab" && i + 1 < argc) tabIndex = QString::fromLocal8Bit(argv[++i]).toInt();
+        else if (!a.startsWith('-') && sample.isEmpty()) sample = a;
+    }
+
+    MainWindow window;
+    window.setAutoRun(autoRun);
+    window.setNetResponsePath(netResponse);
+    window.show();
+    if (tabIndex >= 0) window.selectTab(tabIndex);
+    if (!sample.isEmpty()) {
+        QTimer::singleShot(0, &window, [&window, sample] { window.openSample(sample); });
+    }
+    if (!screenshot.isEmpty()) {
+        QTimer::singleShot(3500, &window, [&window, screenshot] {
+            window.grab().save(screenshot);
+            QApplication::quit();
+        });
+    }
+    return app.exec();
+}
