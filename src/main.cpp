@@ -40,12 +40,18 @@ static int runHeadless(const QString& path, const QString& netResponse = {})
             machine.env().writeFile("C:\\sandbox\\net_response.bin", bytes);
         }
     }
+    auto drainNotices = [&machine] {
+        for (const std::string& n : machine.takeNotices())
+            std::printf("net      %s\n", n.c_str());
+    };
+    drainNotices();
     std::printf("image base 0x%llx entry 0x%llx peb 0x%llx\n",
                 (unsigned long long)machine.imageBase(),
                 (unsigned long long)machine.entryPoint(),
                 (unsigned long long)machine.peb());
     for (int i = 0; i < 800 && !machine.faulted() && !machine.finished(); i++)
         machine.runSlice(500000);
+    drainNotices();
     std::printf("finished=%d faulted=%d exit=%u instructions=%llu error=%s\n",
                 (int)machine.finished(), (int)machine.faulted(),
                 machine.exitCode(),

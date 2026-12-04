@@ -2,7 +2,12 @@
 #include "runtime/anti_vm.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 
 namespace emu {
 
@@ -70,6 +75,9 @@ bool Machine::load(const std::string& path, std::string& err)
     tlsQueue_.clear();
     tlsIndex_ = 0;
     received_.clear();
+    notices_.clear();
+    noticeDrain_ = 0;
+    placeholderUnwinds_ = 0;
     loaded_ = false;
     faulted_ = false;
     finished_ = false;
@@ -125,6 +133,7 @@ bool Machine::load(const std::string& path, std::string& err)
     }
     setupMainStackAndEntry();
     loaded_ = true;
+    autoArmNetworkResponse();
     return true;
 }
 
@@ -1040,10 +1049,10 @@ void Machine::switchThread()
     switchThread();
 }
 
-void Machine::noteReceivedData(u64 addr, u64 len)
+void Machine::noteReceivedData(u64 addr, u64 len, bool placeholder)
 {
     if (!addr || !len) return;
-    received_.push_back({addr, len});
+    received_.push_back({addr, len, placeholder});
     if (received_.size() > 64) received_.erase(received_.begin());
 }
 
@@ -1052,6 +1061,95 @@ bool Machine::inReceivedData(u64 addr) const
     for (const ReceivedRange& r : received_)
         if (addr >= r.addr && addr < r.addr + r.len) return true;
     return false;
+}
+
+bool Machine::placeholderAt(u64 addr) const
+{
+    for (const ReceivedRange& r : received_)
+        if (r.placeholder && addr >= r.addr && addr < r.addr + r.len) return true;
+    return false;
+}
+
+void Machine::notice(const std::string& text)
+{
+    notices_.push_back(text);
+    if (notices_.size() > 4096) {
+        notices_.erase(notices_.begin(), notices_.begin() + 2048);
+        noticeDrain_ = noticeDrain_ > 2048 ? noticeDrain_ - 2048 : 0;
+    }
+}
+
+std::vector<std::string> Machine::takeNotices()
+{
+    std::vector<std::string> out;
+    if (noticeDrain_ >= notices_.size()) return out;
+    out.assign(notices_.begin() + (long)noticeDrain_, notices_.end());
+    noticeDrain_ = notices_.size();
+    return out;
+}
+
+void Machine::neutralisePlaceholder()
+{
+    // The stager called into the reply buffer. With no capture armed the buffer
+    // holds a synthetic body, so unwinding is the honest outcome: the payload
+    // was reached, it just is not emulatable data.
+    u64 rsp = cpu_.r.gpr[RSP];
+    u64 retAddr = 0;
+    if (!mem_.read(rsp, retAddr) || !retAddr) {
+        faulted_ = true;
+        error_ = "execution reached a placeholder network reply with no return"
+                 " address";
+        annotateFault();
+        return;
+    }
+    if (++placeholderUnwinds_ > 64) {
+        faulted_ = true;
+        error_ = "placeholder network reply re-entered more than 64 times";
+        return;
+    }
+    u64 entry = cpu_.r.rip;
+    cpu_.r.gpr[RSP] = rsp + 8;
+    cpu_.r.rip = retAddr;
+    cpu_.r.gpr[RAX] = 0;
+    char buf[160];
+    std::snprintf(buf, sizeof(buf),
+                  "neutralised placeholder network reply at 0x%llx,"
+                  " returned to 0x%llx with RAX=0",
+                  (unsigned long long)entry, (unsigned long long)retAddr);
+    notice(buf);
+}
+
+void Machine::autoArmNetworkResponse()
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path sample(samplePath_);
+    fs::path dir = sample.parent_path();
+    if (dir.empty()) dir = fs::current_path(ec);
+    const std::string base = sample.filename().string();
+
+    std::vector<fs::path> candidates;
+    // Per-sample sidecars win: they name the exact capture for this binary.
+    for (const char* suffix : {".net", ".net_response.bin", ".payload.bin", ".c2"})
+        candidates.push_back(dir / (base + suffix));
+    candidates.push_back(dir / "net_response.bin");
+    if (const char* env = std::getenv("X64SANDBOX_NET_DIR")) {
+        fs::path edir(env);
+        candidates.push_back(edir / "net_response.bin");
+        candidates.push_back(edir / (base + ".net"));
+    }
+    for (const fs::path& c : candidates) {
+        if (!fs::is_regular_file(c, ec)) continue;
+        std::ifstream in(c, std::ios::binary);
+        if (!in) continue;
+        std::vector<u8> bytes((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+        if (bytes.empty() || bytes.size() > 8u * 1024 * 1024) continue;
+        if (!env_.writeFile("C:\\sandbox\\net_response.bin", bytes)) continue;
+        notice("network payload armed from " + c.string() + " (" +
+               std::to_string(bytes.size()) + " bytes)");
+        return;
+    }
 }
 
 void Machine::annotateFault()
@@ -1077,6 +1175,11 @@ void Machine::runSlice(int budget)
                 if (finished_) return;
                 continue;
             }
+        }
+        if (placeholderAt(cpu_.r.rip)) {
+            neutralisePlaceholder();
+            if (faulted_) return;
+            continue;
         }
         instrSinceSwitch_++;
         bool ok = cpu_.step();
@@ -1125,6 +1228,11 @@ u64 Machine::callGuestFunction(u64 fn, const std::vector<u64>& args,
     for (u32 i = 0; i < maxInstructions; i++) {
         if (cpu_.r.rip == guestCallSentinel_) { retVal = cpu_.r.gpr[RAX]; break; }
         if (faulted_ || finished_) { failed = true; break; }
+        if (placeholderAt(cpu_.r.rip)) {
+            neutralisePlaceholder();
+            if (faulted_) { failed = true; break; }
+            continue;
+        }
         if (!cpu_.step()) { failed = true; faulted_ = true; error_ = cpu_.lastError(); annotateFault(); break; }
         tsc_ += 5;
     }
@@ -1161,6 +1269,12 @@ bool Machine::runThreadUntilExit(u32 tid, u32 maxInstructions)
         cpu_.r = t.regs;
         cpu_.r.fsbase = 0;
         cpu_.r.gsbase = t.teb;
+        if (placeholderAt(cpu_.r.rip)) {
+            neutralisePlaceholder();
+            if (faulted_) { failed = true; break; }
+            t.regs = cpu_.r;
+            continue;
+        }
         if (!cpu_.step()) {
             if (!cpu_.lastError().empty() && cpu_.lastError().rfind("HLT", 0) != 0) {
                 faulted_ = true;

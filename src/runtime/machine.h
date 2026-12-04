@@ -182,8 +182,13 @@ public:
 
     // Bytes returned by recv. Execution landing here means the guest is
     // running attacker data, which changes how a fault should be read.
-    void noteReceivedData(u64 addr, u64 len);
+    void noteReceivedData(u64 addr, u64 len, bool placeholder);
     bool inReceivedData(u64 addr) const;
+
+    // Console-side events that are not API calls (network payload decisions,
+    // placeholder unwinds). Drained by the GUI worker and by headless mode.
+    std::vector<std::string> takeNotices();
+    void notice(const std::string& text);
 
     void logApi(const std::string& module, const std::string& name,
                 const std::string& args, const std::string& resultText,
@@ -199,6 +204,9 @@ private:
     bool setupProcess();
     void setupThreads();
     void annotateFault();
+    void autoArmNetworkResponse();
+    bool placeholderAt(u64 addr) const;
+    void neutralisePlaceholder();
     void switchThread();
     void markThreadDead(GuestThread& t, u32 code);
     GuestThread* activeThread();
@@ -260,8 +268,15 @@ private:
     size_t tlsIndex_ = 0;
     bool atMainEntry_ = false;
 
-    struct ReceivedRange { u64 addr; u64 len; };
+    struct ReceivedRange {
+        u64 addr = 0;
+        u64 len = 0;
+        bool placeholder = false; // dummy reply, not a captured payload
+    };
     std::vector<ReceivedRange> received_;
+    std::deque<std::string> notices_;
+    size_t noticeDrain_ = 0;
+    u32 placeholderUnwinds_ = 0;
 
     u64 processHeapHandle_ = 0;
     u64 heapBump_ = 0;

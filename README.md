@@ -146,26 +146,35 @@ curl -s -X POST http://127.0.0.1:8765/mcp \
 The daemon is loopback-only and has no authentication; keep it bound to a
 trusted desktop.
 
-### Replaying a captured C2 response
+### Network responses
 
-Download-and-execute samples often treat the socket reply as raw shellcode.
-Drop the captured response into the virtual filesystem and `recv` serves it
-byte for byte:
+Download-and-execute samples treat the socket reply as raw shellcode. `recv`
+serves whatever is in `C:\sandbox\net_response.bin`, and that file is armed
+automatically at load time from the first match of:
+
+1. `<sample>.net`, `<sample>.net_response.bin`, `<sample>.payload.bin`,
+   `<sample>.c2` beside the sample.
+2. `net_response.bin` in the sample's directory.
+3. `$X64SANDBOX_NET_DIR/net_response.bin` or `$X64SANDBOX_NET_DIR/<sample>.net`.
+
+So a captured payload only has to sit next to the sample — no flags. Explicit
+arming still wins over autodetection:
 
 - GUI: create `C:\sandbox\net_response.bin` in the **Files** tab.
-- CLI: `--net-response <host-file>` arms it before the sample runs.
+- CLI: `--net-response <host-file>`.
 - MCP: `write_file` with `{"path":"C:\\sandbox\\net_response.bin","base64":"..."}`.
 
-Without that file, `recv` returns a benign `HTTP/1.1 200 OK` with an empty body;
-the stager will jump into those header bytes and fault in the payload buffer.
-Execution faults that land inside a `recv` buffer say so directly:
+With nothing armed, `recv` answers a synthetic `HTTP/1.1 200 OK` body. If the
+stager then calls into that buffer, the call is unwound instead of executed:
+`RAX` is zeroed and control returns to the caller, which the Console reports.
 
 ```
-execution fault: memory read fault at RIP=0x10000400E (executing bytes returned by recv; arm a captured payload with --net-response <file> or write C:\sandbox\net_response.bin)
+[NET] neutralised placeholder network reply at 0x100004000, returned to 0x140001448 with RAX=0
 ```
 
-That message means the emulator reached the payload and the payload is not
-there — it is not an emulation bug.
+The run finishes normally instead of faulting inside header bytes. A real
+captured payload is executed for real; if it faults there, that fault is real
+and is annotated with the address it landed in.
 
 ### Anti-VM / anti-debug surface
 

@@ -701,6 +701,10 @@ void EmulatorWorker::onTick()
 
     if (running_) {
         machine_->runSlice(120000);
+        // Drain network notices before the exit line so the console reads in
+        // the order things actually happened.
+        for (const std::string& n : machine_->takeNotices())
+            log("net", QString::fromStdString(n));
         if (machine_->faulted()) {
             running_ = false;
             log("error", "execution fault: " + QString::fromStdString(machine_->error()));
@@ -732,6 +736,8 @@ void EmulatorWorker::onTick()
             }
             emit traceBatch(out);
         }
+        for (const std::string& n : machine_->takeNotices())
+            log("net", QString::fromStdString(n));
         auto calls = machine_->takeApiCalls();
         if (!calls.empty()) {
             QVector<ApiRecord> out;

@@ -622,16 +622,22 @@ void register_network_anon(ApiRegistry& r)
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
                 "Content-Length: 0\r\nConnection: close\r\n\r\n";
             std::vector<u8> data;
-            if (auto f = m.env().readFile("C:\\sandbox\\net_response.bin")) data = *f;
-            else data.assign(fallback.begin(), fallback.end());
+            bool placeholder = false;
+            if (auto f = m.env().readFile("C:\\sandbox\\net_response.bin")) {
+                data = *f;
+            } else {
+                data.assign(fallback.begin(), fallback.end());
+                placeholder = true;
+            }
             if (h->pos >= data.size()) { h->subKey = "read"; return 0; }
             size_t left = data.size() - (size_t)h->pos;
             u32 n = (u32)std::min<size_t>((size_t)a[2], left);
             if (a[1] && n) {
                 m.memory().write(a[1], data.data() + h->pos, n);
                 // Stagers routinely call straight into the reply buffer, so the
-                // fault reporter needs to know this range is attacker bytes.
-                m.noteReceivedData(a[1], n);
+                // runtime needs to know whether these are attacker bytes or the
+                // synthetic placeholder it produced itself.
+                m.noteReceivedData(a[1], n, placeholder);
             }
             h->pos += n;
             h->subKey = "read";
