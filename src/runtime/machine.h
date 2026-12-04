@@ -180,6 +180,11 @@ public:
     bool handleStub(u64 addr);
     void handleSyscall(u32 ssn);
 
+    // Bytes returned by recv. Execution landing here means the guest is
+    // running attacker data, which changes how a fault should be read.
+    void noteReceivedData(u64 addr, u64 len);
+    bool inReceivedData(u64 addr) const;
+
     void logApi(const std::string& module, const std::string& name,
                 const std::string& args, const std::string& resultText,
                 u64 result, bool unimplemented);
@@ -193,6 +198,7 @@ private:
     void setupFakeModules();
     bool setupProcess();
     void setupThreads();
+    void annotateFault();
     void switchThread();
     void markThreadDead(GuestThread& t, u32 code);
     GuestThread* activeThread();
@@ -253,6 +259,9 @@ private:
     std::vector<u64> tlsQueue_;
     size_t tlsIndex_ = 0;
     bool atMainEntry_ = false;
+
+    struct ReceivedRange { u64 addr; u64 len; };
+    std::vector<ReceivedRange> received_;
 
     u64 processHeapHandle_ = 0;
     u64 heapBump_ = 0;

@@ -20,7 +20,13 @@ struct Registers {
     u64 gsbase = 0;
     Xmm xmm[16];
     u32 mxcsr = 0x1F80;
-    u64 x87[8] = {};
+    // Aliasing a 64-bit slot through a double pointer is UB; the union gives
+    // the interpreter a legal double view of the same 8 bytes.
+    union X87Slot {
+        u64 u;
+        double d;
+    };
+    X87Slot x87[8] = {};
     int x87Top = 0;
     u16 fpuControl = 0x037F;
 };

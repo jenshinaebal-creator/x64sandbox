@@ -627,7 +627,12 @@ void register_network_anon(ApiRegistry& r)
             if (h->pos >= data.size()) { h->subKey = "read"; return 0; }
             size_t left = data.size() - (size_t)h->pos;
             u32 n = (u32)std::min<size_t>((size_t)a[2], left);
-            if (a[1] && n) m.memory().write(a[1], data.data() + h->pos, n);
+            if (a[1] && n) {
+                m.memory().write(a[1], data.data() + h->pos, n);
+                // Stagers routinely call straight into the reply buffer, so the
+                // fault reporter needs to know this range is attacker bytes.
+                m.noteReceivedData(a[1], n);
+            }
             h->pos += n;
             h->subKey = "read";
             return n;

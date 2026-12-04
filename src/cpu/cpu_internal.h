@@ -133,6 +133,8 @@ struct DecodeCtx {
     bool lock = false;
     std::string text;
 
+    DecodeCtx(CPU& c, Memory& m) : cpu(c), mem(m) {}
+
     bool fetch(u8& out)
     {
         if (len >= 15) {

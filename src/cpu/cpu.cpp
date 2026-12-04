@@ -706,6 +706,30 @@ bool CPU::step()
             }
             break;
         }
+        case 0xD4: case 0xD5:
+            // AAM/AAD only exist in legacy mode; a 64-bit decoder that meets
+            // them is either desynced or executing data.
+            c.faulted = true;
+            c.fault = "invalid opcode " + hex(op, 2) + " (legacy-only in 64-bit mode)";
+            break;
+        case 0xD6: { // SALC, undocumented: AL = CF ? 0xFF : 0x00, flags untouched
+            set_reg(RAX, 1, cf() ? 0xFF : 0x00);
+            T("salc");
+            break;
+        }
+        case 0xD7: { // XLAT: AL = [RBX + zero-extended AL]
+            u64 base = get_reg(RBX, 8) & (c.addr32 ? 0xFFFFFFFFull : ~0ull);
+            u64 off = get_reg(RAX, 1);
+            u8 v = 0;
+            if (!mem_.read(base + off, v)) {
+                c.faulted = true;
+                c.fault = "xlat table read fault";
+                break;
+            }
+            set_reg(RAX, 1, v);
+            T("xlat");
+            break;
+        }
         case 0xC2: {
             u16 imm = 0;
             if (!c.imm16(imm)) { c.faulted = true; c.fault = "trunc"; break; }
@@ -792,9 +816,9 @@ bool CPU::step()
             u8 modrm = 0;
             if (!c.fetch(modrm)) { c.faulted = true; c.fault = "trunc"; break; }
             int mod = modrm >> 6, reg = (modrm >> 3) & 7, rm = modrm & 7;
-            auto xpush = [&](double d) { r.x87Top = (r.x87Top - 1) & 7; std::memcpy(&r.x87[r.x87Top], &d, 8); };
-            auto xpop = [&]() -> double { double d = 0; std::memcpy(&d, &r.x87[r.x87Top], 8); r.x87Top = (r.x87Top + 1) & 7; return d; };
-            auto xst = [&](int i) -> double& { return *(double*)&r.x87[(r.x87Top + i) & 7]; };
+            auto xpush = [&](double d) { r.x87Top = (r.x87Top - 1) & 7; r.x87[r.x87Top].d = d; };
+            auto xpop = [&]() -> double { double d = r.x87[r.x87Top].d; r.x87Top = (r.x87Top + 1) & 7; return d; };
+            auto xst = [&](int i) -> double& { return r.x87[(r.x87Top + i) & 7].d; };
             if (mod != 3) {
                 // Compute operand address for the few memory forms we support.
                 RM m;
@@ -882,7 +906,7 @@ bool CPU::step()
                 if (full == 0xDBE3) {
                     r.x87Top = 0;
                     r.fpuControl = 0x037F;
-                    for (auto& v : r.x87) v = 0;
+                    for (auto& v : r.x87) v.u = 0;
                     T("fninit");
                 }
                 else if (full == 0xDBE2) { T("fnclex"); }

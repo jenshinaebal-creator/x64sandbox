@@ -34,4 +34,7 @@ $CC mapping.c -o mapping.exe -O0 -static
 echo "[+] anti_vm.exe"
 $CC anti_vm.c -o anti_vm.exe -O1 -mno-avx -static -liphlpapi
 
+echo "[+] xlat.exe"
+$CC xlat.c -o xlat.exe -O0 -static
+
 echo "[+] done"

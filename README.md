@@ -158,6 +158,14 @@ byte for byte:
 
 Without that file, `recv` returns a benign `HTTP/1.1 200 OK` with an empty body;
 the stager will jump into those header bytes and fault in the payload buffer.
+Execution faults that land inside a `recv` buffer say so directly:
+
+```
+execution fault: memory read fault at RIP=0x10000400E (executing bytes returned by recv; arm a captured payload with --net-response <file> or write C:\sandbox\net_response.bin)
+```
+
+That message means the emulator reached the payload and the payload is not
+there — it is not an emulation bug.
 
 ### Anti-VM / anti-debug surface
 
@@ -241,3 +249,5 @@ samples/          small test programs built with mingw-w64
 - `net.c` — Winsock connect/send/recv with a canned HTTP response.
 - `anti_vm.exe` — CPUID, RDTSC delta, debugger checks, SMBIOS, registry,
   adapter list, and a summary message box.
+- `xlat.exe` — SALC (`0xD6`) and XLAT (`0xD7`), exit code `0x0F` when all four
+  checks pass.

@@ -69,6 +69,7 @@ bool Machine::load(const std::string& path, std::string& err)
     traceDropped_ = 0;
     tlsQueue_.clear();
     tlsIndex_ = 0;
+    received_.clear();
     loaded_ = false;
     faulted_ = false;
     finished_ = false;
@@ -1039,6 +1040,30 @@ void Machine::switchThread()
     switchThread();
 }
 
+void Machine::noteReceivedData(u64 addr, u64 len)
+{
+    if (!addr || !len) return;
+    received_.push_back({addr, len});
+    if (received_.size() > 64) received_.erase(received_.begin());
+}
+
+bool Machine::inReceivedData(u64 addr) const
+{
+    for (const ReceivedRange& r : received_)
+        if (addr >= r.addr && addr < r.addr + r.len) return true;
+    return false;
+}
+
+void Machine::annotateFault()
+{
+    if (error_.empty()) return;
+    if (!inReceivedData(cpu_.faultRip())) return;
+    // A stager that jumps into its own socket buffer has no payload unless a
+    // response was replayed; say which file turns the fault into a clean run.
+    error_ += " (executing bytes returned by recv; arm a captured payload with"
+              " --net-response <file> or write C:\\sandbox\\net_response.bin)";
+}
+
 void Machine::runSlice(int budget)
 {
     if (!loaded_ || faulted_ || finished_ || stopRequested_) return;
@@ -1063,6 +1088,7 @@ void Machine::runSlice(int budget)
             } else {
                 faulted_ = true;
                 error_ = err;
+                annotateFault();
             }
             return;
         }
@@ -1099,7 +1125,7 @@ u64 Machine::callGuestFunction(u64 fn, const std::vector<u64>& args,
     for (u32 i = 0; i < maxInstructions; i++) {
         if (cpu_.r.rip == guestCallSentinel_) { retVal = cpu_.r.gpr[RAX]; break; }
         if (faulted_ || finished_) { failed = true; break; }
-        if (!cpu_.step()) { failed = true; faulted_ = true; error_ = cpu_.lastError(); break; }
+        if (!cpu_.step()) { failed = true; faulted_ = true; error_ = cpu_.lastError(); annotateFault(); break; }
         tsc_ += 5;
     }
     callDepth_--;
@@ -1139,6 +1165,7 @@ bool Machine::runThreadUntilExit(u32 tid, u32 maxInstructions)
             if (!cpu_.lastError().empty() && cpu_.lastError().rfind("HLT", 0) != 0) {
                 faulted_ = true;
                 error_ = cpu_.lastError();
+                annotateFault();
             }
             failed = true;
             break;
