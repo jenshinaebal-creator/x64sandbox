@@ -10,6 +10,9 @@ namespace emu {
 
 struct Xmm {
     u64 lo = 0, hi = 0;
+    // AVX upper 128 bits. Legacy SSE only touches lo/hi; VEX.128 writes zero
+    // here and VEX.256 writes the second half of the ymm register.
+    u64 upperLo = 0, upperHi = 0;
 };
 
 struct Registers {

@@ -19,6 +19,7 @@ add_executable(x64sandbox
     src/common/memory.cpp
     src/cpu/cpu.cpp
     src/cpu/cpu_sse.cpp
+    src/cpu/cpu_avx.cpp
     src/pe/pe_loader.cpp
     src/runtime/environment.cpp
     src/runtime/api.cpp

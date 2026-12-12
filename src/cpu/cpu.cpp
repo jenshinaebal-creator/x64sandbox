@@ -746,8 +746,7 @@ bool CPU::step()
             break;
         }
         case 0xC4: case 0xC5:
-            c.faulted = true;
-            c.fault = "VEX/AVX instruction not implemented";
+            if (!exec_vex(c, op)) handled = false;
             break;
         case 0xC6: case 0xC7: {
             RM m;

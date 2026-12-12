@@ -917,6 +917,38 @@ bool exec_map2(DecodeCtx& c)
         T("haddps/hsubps");
         break;
     }
+    case 0x63: case 0x67: case 0x6B: { // packsswb / packuswb / packssdw
+        RM m;
+        if (!parse_modrm(c, m)) break;
+        u128 a = ((u128)cpu.r.xmm[m.regField & 15].hi << 64) | cpu.r.xmm[m.regField & 15].lo;
+        u128 b = 0;
+        if (!read_rm_bytes(c, m, 16, b)) { c.faulted = true; c.fault = "pack read fault"; break; }
+        u128 r = 0;
+        if (op == 0x6B) {
+            for (int i = 0; i < 8; i++) {
+                const u128 src = i < 4 ? a : b;
+                const int lane = i < 4 ? i : i - 4;
+                s32 v = (s32)lane32(src, lane);
+                v = std::clamp(v, -32768, 32767);
+                r |= (u128)(u16)v << (16 * i);
+            }
+            T("packssdw");
+        } else {
+            const bool us = (op == 0x67);
+            for (int i = 0; i < 16; i++) {
+                const u128 src = i < 8 ? a : b;
+                const int lane = i < 8 ? i : i - 8;
+                s16 v = (s16)(src >> (16 * lane));
+                int out = v;
+                out = us ? std::clamp(out, 0, 255) : std::clamp(out, -128, 127);
+                r |= (u128)(u8)out << (8 * i);
+            }
+            T(us ? "packuswb" : "packsswb");
+        }
+        cpu.r.xmm[m.regField & 15].lo = (u64)r;
+        cpu.r.xmm[m.regField & 15].hi = (u64)(r >> 64);
+        break;
+    }
     case 0x60: case 0x61: case 0x62: case 0x68: case 0x69: case 0x6A:
     case 0x6C: case 0x6D: {
         RM m;

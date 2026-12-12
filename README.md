@@ -245,7 +245,15 @@ samples/          small test programs built with mingw-w64
 
 ## Known limits
 
-- No AVX/VEX, no AES-NI/VAES, no x87 transcendental edge cases.
+- AVX/AVX2/FMA coverage targets the subset emitted by CRT and math code:
+  vector moves, integer/logic/shift/pack/compare ops, scalar and packed
+  float/double arithmetic, FMA, broadcasts and 128-bit lane insert/extract.
+  No gather/scatter, no AVX-512, no AES-NI/VAES, no x87 transcendental edge
+  cases.
+- No TLS stack. `ws2_32` ordinal imports are mapped to their real handlers and
+  `recv` can replay a captured payload, but a sample that performs its own TLS
+  handshake will fail at the handshake unless the capture is a matching server
+  transcript.
 - No real SEH unwinding; `__C_specific_handler` is a stub. C++ exceptions in
   guest code are not unwound.
 - No kernel, no driver emulation, no real network. TCP connect/send/recv are

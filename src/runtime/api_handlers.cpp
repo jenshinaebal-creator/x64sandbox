@@ -2026,6 +2026,11 @@ void register_kernel32_anon(ApiRegistry& r)
         [](Machine& m, const u64* a) -> u64 { return m.tlsGet((size_t)a[0]); });
     add("FlsSetValue", {{"dwFlsIndex", ArgKind::Decimal}, {"lpFlsData", ArgKind::Pointer}},
         [](Machine& m, const u64* a) -> u64 { m.tlsSet((size_t)a[0], a[1]); return 1; }, true);
+    // Undocumented fast-path exports resolved dynamically by newer CRTs.
+    add("FlsGetValue2", {{"dwFlsIndex", ArgKind::Decimal}},
+        [](Machine& m, const u64* a) -> u64 { return m.tlsGet((size_t)a[0]); });
+    add("FlsSetValue2", {{"dwFlsIndex", ArgKind::Decimal}, {"lpFlsData", ArgKind::Pointer}},
+        [](Machine& m, const u64* a) -> u64 { m.tlsSet((size_t)a[0], a[1]); return 1; }, true);
 
     add("InterlockedIncrement", {{"Addend", ArgKind::Pointer}},
         [](Machine& m, const u64* a) -> u64 {

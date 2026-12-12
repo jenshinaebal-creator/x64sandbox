@@ -189,4 +189,8 @@ bool exec_map2(DecodeCtx& c);
 bool exec_map3(DecodeCtx& c);
 bool exec_map4(DecodeCtx& c);
 
+// VEX-encoded (AVX/AVX2/FMA) instructions. `opcodeByte` is 0xC4 or 0xC5; the
+// VEX prefix bytes are read by the executor.
+bool exec_vex(DecodeCtx& c, u8 opcodeByte);
+
 } // namespace emu::detail

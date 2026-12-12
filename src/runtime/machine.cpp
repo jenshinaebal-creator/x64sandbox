@@ -31,6 +31,51 @@ std::string pathBasename(const std::string& p)
     return pos == std::string::npos ? p : p.substr(pos + 1);
 }
 
+// PE imports by ordinal arrive with an empty name. Map the common ws2_32
+// ordinals so send/recv/connect reach their real handlers instead of a
+// generic "#19" stub.
+std::string ordinalImportName(const std::string& module, u16 ordinal)
+{
+    if (module != "ws2_32.dll") return {};
+    switch (ordinal) {
+    case 1: return "accept";
+    case 2: return "bind";
+    case 3: return "closesocket";
+    case 4: return "connect";
+    case 5: return "getpeername";
+    case 6: return "getsockname";
+    case 7: return "getsockopt";
+    case 8: return "htonl";
+    case 9: return "htons";
+    case 10: return "ioctlsocket";
+    case 11: return "inet_addr";
+    case 12: return "inet_ntoa";
+    case 13: return "listen";
+    case 14: return "ntohl";
+    case 15: return "ntohs";
+    case 16: return "recv";
+    case 17: return "recvfrom";
+    case 18: return "select";
+    case 19: return "send";
+    case 20: return "sendto";
+    case 21: return "setsockopt";
+    case 22: return "shutdown";
+    case 23: return "socket";
+    case 24: return "gethostbyaddr";
+    case 25: return "gethostbyname";
+    case 26: return "getprotobyname";
+    case 27: return "getprotobynumber";
+    case 28: return "getservbyname";
+    case 29: return "getservbyport";
+    case 30: return "gethostname";
+    case 111: return "WSAGetLastError";
+    case 112: return "WSASetLastError";
+    case 115: return "WSAStartup";
+    case 116: return "WSACleanup";
+    default: return {};
+    }
+}
+
 } // namespace
 
 Machine::Machine() : cpu_(mem_)
@@ -308,7 +353,9 @@ u64 Machine::resolveImport(const std::string& module, const std::string& name, u
     std::string modName = canonicalModule(module);
     FakeModule* mod = ensureModule(modName);
     if (!mod) return 0;
-    return addStub(*mod, name, ordinal);
+    std::string func = name;
+    if (func.empty()) func = ordinalImportName(modName, ordinal);
+    return addStub(*mod, func, ordinal);
 }
 
 u64 Machine::getModuleBase(const std::string& name) const
