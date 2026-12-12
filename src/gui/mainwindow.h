@@ -3,6 +3,7 @@
 #include "gui/records.h"
 
 #include <QMainWindow>
+#include <QJsonObject>
 #include <QPair>
 #include <QSet>
 #include <QStringList>
@@ -42,6 +43,7 @@ public:
 
     void openSample(const QString& path);
     void addBreakpoint(quint64 address);
+    void dumpAllDataTo(const QString& path, bool includeMemory);
     void setAutoRun(bool on) { autoRun_ = on; }
     void setNetResponsePath(const QString& p) { netResponsePath_ = p; }
     void selectTab(int index);
@@ -76,11 +78,13 @@ private slots:
     void onApiStats(const QVector<ApiStat>& stats);
     void onSampleInfo(const SampleInfo& info);
     void onAnalysisStatus(const QString& text);
+    void onAllDataDumped(const QString& path, bool ok, const QString& message);
     void onRenderTick();
     void toggleBreakpointAtRip();
     void clearBreakpoints();
     void applyTheme(int modeValue);
     void exportReport(bool json);
+    void exportAllData(bool includeMemory);
     void showPalette();
     void onPaletteChosen(int index);
 
@@ -105,6 +109,8 @@ private:
     void applyQuickFilter(const QString& text);
     void goToMemory(quint64 address);
     void flushRenderQueues();
+    QJsonObject buildAnalysisJson() const;
+    void pushAnalysisData();
     void buildPaletteCommands();
 
     EmulatorWorker* worker_ = nullptr;
@@ -137,6 +143,8 @@ private:
     QAction* themeLightAct_ = nullptr;
     QAction* reportMdAct_ = nullptr;
     QAction* reportJsonAct_ = nullptr;
+    QAction* allDataAct_ = nullptr;
+    QAction* allDataMemoryAct_ = nullptr;
     QMenu* recentMenu_ = nullptr;
     QLabel* stateLabel_ = nullptr;
     QLabel* statsLabel_ = nullptr;

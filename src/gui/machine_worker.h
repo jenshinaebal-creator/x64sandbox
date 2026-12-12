@@ -42,6 +42,8 @@ public slots:
     void appendLog(const QString& level, const QString& text);
     void setBreakpoints(const QVector<quint64>& addresses);
     void setSpeedPercent(int percent);
+    void writeAllData(const QString& path, bool includeMemory, const QJsonObject& extras);
+    void setAnalysisData(const QJsonObject& analysis);
     void dumpApiCall(quint64 seq, const QString& path, int argIndex,
                      bool includeBinary);
 
@@ -72,6 +74,7 @@ signals:
     void memoryReadReady(quint64 addr, const QByteArray& data);
     void memoryMapReady(const QVector<MemoryRegionInfo>& regions);
     void apiDumpReady(const QString& path, bool ok, const QString& error);
+    void allDataDumped(const QString& path, bool ok, const QString& message);
     void logMessage(const QString& level, const QString& text);
 
 private slots:
@@ -84,11 +87,13 @@ private:
     void log(const QString& level, const QString& text);
     QJsonObject machineStateJson() const;
     QJsonObject mcpTool(const QString& tool, const QJsonObject& args);
+    QJsonObject dumpAllDataJson(bool includeMemory) const;
     QVector<MemoryRegionInfo> memoryRegions() const;
     void installBreakpointCheck();
     void runIgnoringBreakpoints(int count);
 
     std::unique_ptr<emu::Machine> machine_;
+    QJsonObject analysisData_;
     QString lastApiDumpMessage_;
     QString lastApiDumpError_;
     QTimer* timer_ = nullptr;

@@ -23,6 +23,7 @@ public:
     QString filterText() const;
     void setFilterText(const QString& text);
     void goToRip();
+    QVector<TraceRecord> allRecords() const { return records_; }
 
 signals:
     void breakpointToggled(quint64 address);

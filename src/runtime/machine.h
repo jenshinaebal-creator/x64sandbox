@@ -110,6 +110,9 @@ public:
     std::vector<ApiCallRecord> takeApiCalls();
     std::vector<TraceEntry> recentTrace(size_t maxEntries) const;
     std::vector<ApiCallRecord> recentApiCalls(size_t maxEntries) const;
+    std::vector<TraceEntry> traceSnapshot() const;
+    std::vector<ApiCallRecord> allApiCalls() const;
+    std::vector<GuestThread> threadsSnapshot() const;
 
     struct ModuleInfo {
         std::string name;

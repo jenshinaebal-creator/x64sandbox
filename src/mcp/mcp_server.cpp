@@ -112,6 +112,14 @@ QJsonArray mcpToolDefinitions()
                       {"path"}));
     tools.append(tool("dump_memory", "Dump all mapped guest memory to a .bin image + .json index.",
                       {{"path", prop("string", "Host output path")}}, {"path"}));
+    tools.append(tool("dump_all_json",
+                      "Write the complete analysis state to one JSON file: sample hashes, "
+                      "registers, threads, modules, PE headers/imports/exports, memory map, "
+                      "strings, all API calls, trace, sandbox files, registry, handles, "
+                      "breakpoints and console log.",
+                      {{"path", prop("string", "Host output .json path")},
+                       {"include_memory", prop("boolean", "Include base64 bytes per memory region (default false)")}},
+                      {"path"}));
     tools.append(tool("set_register", "Set a guest register (GPR, RIP, RFLAGS, segment bases).",
                       {{"name", prop("string", "Register name, e.g. rax or rip")},
                        {"value", prop("string", "Numeric value, e.g. 0x401000")}},

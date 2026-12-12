@@ -77,6 +77,7 @@ public:
     bool regDeleteKey(const std::string& key);
     std::vector<std::string> regEnumKeys(const std::string& key) const;
     std::vector<std::pair<std::string, RegValue>> regEnumValues(const std::string& key) const;
+    std::map<std::string, std::vector<std::pair<std::string, RegValue>>> registrySnapshot() const;
     void seedDefaultRegistry(const HostProfile& profile);
 
     // Handles

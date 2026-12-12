@@ -32,6 +32,7 @@ public:
     void clearAll();
     void setDumpResult(const QString& path, bool ok, const QString& error);
     void setFilterText(const QString& text);
+    QVector<ApiRecord> allRecords() const { return records_; }
 
     // Supplied by the main window: asks the worker for the argument descriptors
     // of one call. Called synchronously while the context menu is built.

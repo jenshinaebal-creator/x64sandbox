@@ -395,6 +395,21 @@ std::vector<std::pair<std::string, RegValue>> Environment::regEnumValues(const s
     return out;
 }
 
+std::map<std::string, std::vector<std::pair<std::string, RegValue>>>
+Environment::registrySnapshot() const
+{
+    std::map<std::string, std::vector<std::pair<std::string, RegValue>>> out;
+    for (const std::string& key : regKeys_) out[key];
+    for (const auto& kv : regValues_) {
+        const size_t slash = kv.first.find_last_of('\\');
+        if (slash == std::string::npos) continue;
+        const std::string key = kv.first.substr(0, slash);
+        const std::string name = kv.first.substr(slash + 1);
+        out[key].emplace_back(name, kv.second);
+    }
+    return out;
+}
+
 void Environment::seedDefaultRegistry(const HostProfile& p)
 {
     auto sz = [](const std::string& s) {

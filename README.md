@@ -238,6 +238,32 @@ PE32 (i386) samples load through the same pipeline with a 32-bit process view:
 `samples32/build.sh` builds the regression set with i686 mingw-w64:
 `hello32.exe`, `arith32.exe`, `threads32.exe`, `sse32.exe`.
 
+### Dump everything to JSON
+
+`File → Dump all data to JSON...` (`Ctrl+Shift+J`) writes one JSON document with
+every record the bench has gathered:
+
+- sample bytes (base64), SHA-256/MD5, PE headers, sections, imports with resolved
+  IAT values, exports, TLS callbacks and relocation directory
+- registers (GPR/XMM/x87), flags, full thread list, modules, memory regions,
+  allocations and optional base64 memory bytes per region
+- all strings, all API calls with raw argument words, the execution trace,
+  console log, breakpoints, sandbox files with contents, registry keys/values and
+  live handles
+- GUI analysis: sample hashes/entropy/sections, IOCs, API frequency, the
+  disassembly view, API table and strings view
+
+The second menu entry, `Dump all data + guest memory to JSON...`, additionally
+embeds base64 bytes for every mapped region (large files; expect tens of MB for
+normal samples). The MCP tool `dump_all_json` exposes the worker-side core
+document with `{"path": "...", "include_memory": false}`; when driven by the GUI
+it also includes the live analysis block. For scripted GUI dumps:
+
+```bash
+./build/x64sandbox sample.exe --run --dump-all all.json
+./build/x64sandbox sample.exe --run --dump-all all.json --dump-all-memory
+```
+
 ## Memory dump format
 
 ```

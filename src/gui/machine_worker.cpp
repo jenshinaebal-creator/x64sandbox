@@ -4,6 +4,7 @@
 
 #include <QDateTime>
 #include <QElapsedTimer>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -116,6 +117,11 @@ void EmulatorWorker::setSpeedPercent(int percent)
 {
     speedPercent_ = std::clamp(percent, 5, 800);
     log("info", QString("emulation speed: %1%").arg(speedPercent_));
+}
+
+void EmulatorWorker::setAnalysisData(const QJsonObject& analysis)
+{
+    analysisData_ = analysis;
 }
 
 void EmulatorWorker::installBreakpointCheck()
@@ -649,6 +655,405 @@ static QString printableAscii(const QByteArray& data)
     return out;
 }
 
+static const char* handleTypeName(emu::HandleInfo::Type type)
+{
+    switch (type) {
+    case emu::HandleInfo::File: return "file";
+    case emu::HandleInfo::Find: return "find";
+    case emu::HandleInfo::Process: return "process";
+    case emu::HandleInfo::Thread: return "thread";
+    case emu::HandleInfo::Event: return "event";
+    case emu::HandleInfo::Mutex: return "mutex";
+    case emu::HandleInfo::RegistryKey: return "registry_key";
+    case emu::HandleInfo::Socket: return "socket";
+    case emu::HandleInfo::Internet: return "internet";
+    case emu::HandleInfo::Token: return "token";
+    case emu::HandleInfo::Heap: return "heap";
+    case emu::HandleInfo::Section: return "section";
+    default: return "other";
+    }
+}
+
+static QJsonObject registersJson(const emu::Registers& regs)
+{
+    static const char* names[16] = {"rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi",
+                                    "r8","r9","r10","r11","r12","r13","r14","r15"};
+    QJsonObject o;
+    QJsonObject gpr;
+    for (int i = 0; i < 16; i++) gpr[names[i]] = mcpHex(regs.gpr[i]);
+    o["gpr"] = gpr;
+    o["rip"] = mcpHex(regs.rip);
+    o["rflags"] = mcpHex(regs.rflags);
+    o["fs_base"] = mcpHex(regs.fsbase);
+    o["gs_base"] = mcpHex(regs.gsbase);
+    o["mxcsr"] = mcpHex(regs.mxcsr);
+    o["x87_top"] = regs.x87Top;
+    o["x87_control"] = mcpHex(regs.fpuControl);
+    QJsonArray x87;
+    for (int i = 0; i < 8; i++) x87.append(mcpHex(regs.x87[i].u));
+    o["x87"] = x87;
+    QJsonArray xmm;
+    for (int i = 0; i < 16; i++) {
+        QJsonObject x;
+        x["lo"] = mcpHex(regs.xmm[i].lo);
+        x["hi"] = mcpHex(regs.xmm[i].hi);
+        x["upper_lo"] = mcpHex(regs.xmm[i].upperLo);
+        x["upper_hi"] = mcpHex(regs.xmm[i].upperHi);
+        xmm.append(x);
+    }
+    o["xmm"] = xmm;
+    return o;
+}
+
+static QJsonObject flagsJson(quint64 flags)
+{
+    return QJsonObject{
+        {"cf", (flags & 1) != 0}, {"pf", (flags & 4) != 0},
+        {"af", (flags & 16) != 0}, {"zf", (flags & 64) != 0},
+        {"sf", (flags & 128) != 0}, {"tf", (flags & 256) != 0},
+        {"if", (flags & 512) != 0}, {"df", (flags & 1024) != 0},
+        {"of", (flags & 2048) != 0},
+    };
+}
+
+QJsonObject EmulatorWorker::dumpAllDataJson(bool includeMemory) const
+{
+    QJsonObject root;
+    root["schema"] = "x64sandbox.dump.v1";
+    root["generated"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    root["loaded"] = machine_ != nullptr;
+    if (!machine_) return root;
+
+    const emu::MachineSnapshot snap = machine_->snapshot();
+    const emu::PeImage& image = machine_->image();
+    root["arch"] = machine_->is64() ? "x64" : "x86";
+
+    QJsonObject sample;
+    sample["host_path"] = QString::fromStdString(machine_->samplePath());
+    sample["windows_path"] = QString::fromStdString(machine_->sampleWindowsPath());
+    sample["command_line"] = QString::fromStdString(machine_->commandLine());
+    sample["image_base"] = mcpHex(machine_->imageBase());
+    sample["entry_point"] = mcpHex(machine_->entryPoint());
+    sample["peb"] = mcpHex(machine_->peb());
+    sample["pid"] = (int)machine_->processId();
+    sample["size"] = (double)image.data.size();
+    sample["sha256"] = QString::fromLatin1(
+        QCryptographicHash::hash(QByteArray((const char*)image.data.data(), (int)image.data.size()),
+                                 QCryptographicHash::Sha256).toHex());
+    sample["md5"] = QString::fromLatin1(
+        QCryptographicHash::hash(QByteArray((const char*)image.data.data(), (int)image.data.size()),
+                                 QCryptographicHash::Md5).toHex());
+    sample["file_base64"] = QString::fromLatin1(
+        QByteArray((const char*)image.data.data(), (int)image.data.size()).toBase64());
+    sample["command_line_source"] = "host loader";
+    root["sample"] = sample;
+
+    QJsonObject machine;
+    machine["running"] = running_;
+    machine["faulted"] = snap.faulted;
+    machine["finished"] = snap.finished;
+    machine["error"] = QString::fromStdString(snap.error);
+    machine["exit_code"] = (int)machine_->exitCode();
+    machine["instructions"] = (double)snap.instructions;
+    machine["tick_ms"] = (double)snap.tickMs;
+    machine["tsc"] = mcpHex(snap.tsc);
+    machine["active_thread_id"] = (int)snap.activeThreadId;
+    machine["thread_count"] = (int)snap.threadCount;
+    machine["process_id"] = (int)snap.processId;
+    machine["registers"] = registersJson(machine_->cpu().r);
+    machine["flags"] = flagsJson(machine_->cpu().r.rflags);
+    QJsonArray threadSummary;
+    for (const std::string& line : snap.threadSummary)
+        threadSummary.append(QString::fromStdString(line));
+    machine["thread_summary"] = threadSummary;
+    root["machine"] = machine;
+
+    QJsonArray threads;
+    for (const emu::GuestThread& t : machine_->threadsSnapshot()) {
+        QJsonObject o;
+        o["id"] = (int)t.id;
+        o["handle"] = mcpHex(t.handle);
+        o["teb"] = mcpHex(t.teb);
+        o["stack_base"] = mcpHex(t.stackBase);
+        o["stack_size"] = (double)t.stackSize;
+        o["start_routine"] = mcpHex(t.startRoutine);
+        o["start_parameter"] = mcpHex(t.startParam);
+        o["alive"] = t.alive;
+        o["sleeping"] = t.sleeping;
+        o["main"] = t.main;
+        o["wake_tick"] = (double)t.wakeTick;
+        o["wait_handle"] = mcpHex(t.waitHandle);
+        o["exit_code"] = (int)t.exitCode;
+        o["name"] = QString::fromStdString(t.name);
+        o["registers"] = registersJson(t.regs);
+        threads.append(o);
+    }
+    root["threads"] = threads;
+
+    QJsonArray modules;
+    for (const emu::Machine::ModuleInfo& m : machine_->modulesSnapshot()) {
+        QJsonObject o;
+        o["name"] = QString::fromStdString(m.name);
+        o["path"] = QString::fromStdString(m.path);
+        o["base"] = mcpHex(m.base);
+        o["size"] = (double)m.size;
+        o["entry_point"] = mcpHex(m.entryPoint);
+        o["exports"] = (double)m.exports;
+        modules.append(o);
+    }
+    root["modules"] = modules;
+
+    QJsonArray regions;
+    quint64 mappedBytes = 0;
+    QJsonArray allocations;
+    for (const auto& kv : machine_->allocationsSnapshot()) {
+        QJsonObject o;
+        o["base"] = mcpHex(kv.first);
+        o["size"] = (double)kv.second;
+        allocations.append(o);
+    }
+    root["allocations"] = allocations;
+    for (const MemoryRegionInfo& r : memoryRegions()) {
+        mappedBytes += r.size;
+        QJsonObject o;
+        o["base"] = mcpHex(r.base);
+        o["size"] = (double)r.size;
+        o["protect"] = mcpHex(r.protect);
+        o["executable"] = r.executable;
+        if (includeMemory && r.size <= (quint64)64 * 1024 * 1024) {
+            QByteArray bytes((int)r.size, '\0');
+            if (machine_->memory().read(r.base, bytes.data(), (size_t)r.size))
+                o["bytes_base64"] = QString::fromLatin1(bytes.toBase64());
+            else
+                o["bytes_error"] = "read failed";
+        }
+        regions.append(o);
+    }
+    root["memory"] = QJsonObject{
+        {"regions", regions},
+        {"mapped_bytes", (double)mappedBytes},
+        {"include_bytes", includeMemory},
+    };
+
+    QJsonArray strings;
+    for (const emu::MemoryString& s : machine_->scanStrings(100000)) {
+        QJsonObject o;
+        o["address"] = mcpHex(s.addr);
+        o["type"] = s.wide ? "utf16" : "ascii";
+        o["text"] = QString::fromStdString(s.text);
+        strings.append(o);
+    }
+    root["strings"] = strings;
+
+    QJsonArray apiCalls;
+    for (const emu::ApiCallRecord& call : machine_->allApiCalls()) {
+        QJsonObject o;
+        o["seq"] = (double)call.seq;
+        o["tick"] = (double)call.tick;
+        o["thread_id"] = (int)call.threadId;
+        o["rip"] = mcpHex(call.rip);
+        o["module"] = QString::fromStdString(call.module);
+        o["name"] = QString::fromStdString(call.name);
+        o["args"] = QString::fromStdString(call.args);
+        o["return_text"] = QString::fromStdString(call.resultText);
+        o["return_value"] = mcpHex(call.result);
+        o["unimplemented"] = call.unimplemented;
+        QJsonArray raw;
+        for (u64 value : call.rawArgs) raw.append(mcpHex(value));
+        o["raw_args"] = raw;
+        apiCalls.append(o);
+    }
+    root["api_calls"] = apiCalls;
+    root["api_call_count"] = apiCalls.size();
+
+    QJsonArray trace;
+    for (const emu::TraceEntry& t : machine_->traceSnapshot()) {
+        QJsonObject o;
+        o["seq"] = (double)t.seq;
+        o["rip"] = mcpHex(t.rip);
+        o["text"] = QString::fromStdString(t.text);
+        o["bytes"] = QString::fromLatin1(
+            QByteArray((const char*)t.bytes, std::clamp(t.len, 0, 16)).toHex());
+        trace.append(o);
+    }
+    root["trace"] = trace;
+
+    QJsonObject pe;
+    pe["is64"] = image.is64;
+    pe["machine"] = (int)image.machine;
+    pe["timestamp"] = (double)image.timestamp;
+    pe["preferred_base"] = mcpHex(image.preferredBase);
+    pe["image_base"] = mcpHex(image.imageBase);
+    pe["entry_rva"] = mcpHex(image.entryPointRva);
+    pe["size_of_image"] = (double)image.sizeOfImage;
+    pe["size_of_headers"] = (double)image.sizeOfHeaders;
+    pe["subsystem"] = (int)image.subsystem;
+    pe["dll_characteristics"] = mcpHex(image.dllCharacteristics);
+    pe["checksum"] = mcpHex(image.checksum);
+    pe["is_dll"] = image.isDll;
+    pe["has_relocations"] = image.hasRelocations;
+    pe["reloc_rva"] = mcpHex(image.relocRva);
+    pe["reloc_size"] = (double)image.relocSize;
+    pe["stack_reserve"] = (double)image.stackReserve;
+    pe["stack_commit"] = (double)image.stackCommit;
+    pe["tls_directory_rva"] = mcpHex(image.tlsDirectoryRva);
+    QJsonArray sections;
+    for (const emu::PeSection& s : image.sections) {
+        QJsonObject o;
+        o["name"] = QString::fromStdString(s.name);
+        o["rva"] = mcpHex(s.rva);
+        o["virtual_size"] = (double)s.virtualSize;
+        o["raw_size"] = (double)s.rawSize;
+        o["raw_pointer"] = mcpHex(s.rawPtr);
+        o["characteristics"] = mcpHex(s.characteristics);
+        sections.append(o);
+    }
+    pe["sections"] = sections;
+    QJsonArray imports;
+    const int ptrSize = image.is64 ? 8 : 4;
+    for (const emu::PeImport& imp : image.imports) {
+        QJsonObject o;
+        o["module"] = QString::fromStdString(imp.module);
+        o["name"] = QString::fromStdString(imp.name);
+        o["ordinal"] = (int)imp.ordinal;
+        o["iat_rva"] = mcpHex(imp.iatRva);
+        u64 iatValue = 0;
+        machine_->memory().read(image.imageBase + imp.iatRva, &iatValue, (size_t)ptrSize);
+        o["iat_value"] = mcpHex(iatValue);
+        imports.append(o);
+    }
+    pe["imports"] = imports;
+    QJsonArray exports;
+    for (const emu::PeExport& ex : image.exports) {
+        QJsonObject o;
+        o["name"] = QString::fromStdString(ex.name);
+        o["ordinal"] = (int)ex.ordinal;
+        o["rva"] = mcpHex(ex.rva);
+        o["forwarded"] = ex.forwarded;
+        o["forward"] = QString::fromStdString(ex.forward);
+        exports.append(o);
+    }
+    pe["exports"] = exports;
+    QJsonArray tls;
+    for (u64 cb : image.tlsCallbacks) tls.append(mcpHex(cb));
+    pe["tls_callbacks"] = tls;
+    root["pe"] = pe;
+
+    QJsonObject env;
+    env["current_dir"] = QString::fromStdString(machine_->env().currentDir());
+    env["last_error"] = (int)machine_->env().lastError();
+    QJsonArray files;
+    for (const emu::VFileInfo& f : machine_->env().listFiles()) {
+        QJsonObject o;
+        o["path"] = QString::fromStdString(f.path);
+        o["size"] = (double)f.size;
+        o["is_dir"] = f.isDir;
+        o["attributes"] = mcpHex(f.attributes);
+        o["timestamp"] = (double)f.timestamp;
+        if (!f.isDir) {
+            auto data = machine_->env().readFile(f.path);
+            if (data) {
+                QByteArray bytes((const char*)data->data(), (int)data->size());
+                o["base64"] = QString::fromLatin1(bytes.toBase64());
+                QString text = printableAscii(bytes);
+                if (!text.isEmpty()) o["text"] = text;
+            }
+        }
+        files.append(o);
+    }
+    env["files"] = files;
+
+    QJsonObject registry;
+    for (const auto& kv : machine_->env().registrySnapshot()) {
+        QJsonArray values;
+        for (const auto& v : kv.second) {
+            QJsonObject o;
+            o["name"] = QString::fromStdString(v.first);
+            o["type"] = (int)v.second.type;
+            QByteArray bytes((const char*)v.second.data.data(), (int)v.second.data.size());
+            o["data"] = QString::fromStdString(v.second.data);
+            o["base64"] = QString::fromLatin1(bytes.toBase64());
+            values.append(o);
+        }
+        registry[QString::fromStdString(kv.first)] = values;
+    }
+    env["registry"] = registry;
+
+    QJsonArray handles;
+    for (const auto& kv : machine_->env().handlesSnapshot()) {
+        const emu::HandleInfo& h = kv.second;
+        QJsonObject o;
+        o["handle"] = mcpHex(kv.first);
+        o["type"] = handleTypeName(h.type);
+        o["description"] = QString::fromStdString(h.desc);
+        o["path"] = QString::fromStdString(h.path);
+        o["sub_key"] = QString::fromStdString(h.subKey);
+        o["position"] = (double)h.pos;
+        o["value"] = mcpHex(h.value);
+        o["pid"] = (double)h.pid;
+        o["tid"] = (double)h.tid;
+        o["access"] = mcpHex(h.access);
+        o["signalled"] = h.signalled;
+        o["last_error"] = (int)h.lastError;
+        QJsonArray findList;
+        for (const std::string& s : h.findList) findList.append(QString::fromStdString(s));
+        o["find_list"] = findList;
+        o["find_index"] = (double)h.findIndex;
+        handles.append(o);
+    }
+    env["handles"] = handles;
+    root["environment"] = env;
+
+    QJsonArray breakpoints;
+    for (u64 address : breakpoints_) breakpoints.append(mcpHex(address));
+    root["breakpoints"] = breakpoints;
+
+    QJsonArray logs;
+    for (const QString& line : consoleLines_) logs.append(line);
+    root["console"] = logs;
+
+    root["counts"] = QJsonObject{
+        {"threads", (double)threads.size()},
+        {"modules", (double)modules.size()},
+        {"memory_regions", (double)regions.size()},
+        {"strings", (double)strings.size()},
+        {"api_calls", (double)apiCalls.size()},
+        {"trace_entries", (double)trace.size()},
+        {"files", (double)files.size()},
+        {"handles", (double)handles.size()},
+    };
+    if (!analysisData_.isEmpty()) root["analysis"] = analysisData_;
+    return root;
+}
+
+void EmulatorWorker::writeAllData(const QString& path, bool includeMemory,
+                                  const QJsonObject& extras)
+{
+    QJsonObject root = dumpAllDataJson(includeMemory);
+    for (auto it = extras.begin(); it != extras.end(); ++it)
+        root[it.key()] = it.value();
+
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) {
+        const QString error = file.errorString();
+        log("error", "full JSON dump failed: " + error);
+        emit allDataDumped(path, false, error);
+        return;
+    }
+    const QByteArray bytes = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    const bool ok = file.write(bytes) == bytes.size();
+    file.close();
+    const QString message = ok
+        ? QString("wrote %1 bytes (%2 API calls, %3 strings, %4 files)")
+              .arg(bytes.size())
+              .arg(root.value("counts").toObject().value("api_calls").toInt())
+              .arg(root.value("counts").toObject().value("strings").toInt())
+              .arg(root.value("counts").toObject().value("files").toInt())
+        : QString("short write");
+    log(ok ? "ok" : "error", "full JSON dump: " + message + " -> " + path);
+    emit allDataDumped(path, ok, message);
+}
+
 QJsonObject EmulatorWorker::machineStateJson() const
 {
     QJsonObject o;
@@ -958,6 +1363,26 @@ QJsonObject EmulatorWorker::mcpTool(const QString& tool, const QJsonObject& args
         bool ok = machine_->dumpMemory(path.toStdString(), err);
         if (!ok) return mcpErr(QString::fromStdString(err));
         return mcpOk(QJsonObject{{"path", path}});
+    }
+
+    if (tool == "dump_all_json") {
+        QString path = mcpStr(args, "path");
+        if (path.isEmpty()) return mcpErr("path is required");
+        const bool includeMemory = mcpBool(args, "include_memory", false);
+        const QJsonObject dump = dumpAllDataJson(includeMemory);
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly))
+            return mcpErr("cannot write " + path + ": " + file.errorString());
+        const QByteArray bytes = QJsonDocument(dump).toJson(QJsonDocument::Indented);
+        const qint64 written = file.write(bytes);
+        file.close();
+        if (written != bytes.size()) return mcpErr("short write to " + path);
+        QJsonObject result;
+        result["path"] = path;
+        result["bytes"] = (double)bytes.size();
+        result["include_memory"] = includeMemory;
+        result["counts"] = dump.value("counts");
+        return mcpOk(result);
     }
 
     if (tool == "set_register") {

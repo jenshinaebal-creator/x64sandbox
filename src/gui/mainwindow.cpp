@@ -362,6 +362,13 @@ void MainWindow::buildMenus()
     connect(reportMdAct_, &QAction::triggered, this, [this] { exportReport(false); });
     connect(reportJsonAct_, &QAction::triggered, this, [this] { exportReport(true); });
     fileMenu->addSeparator();
+    allDataAct_ = fileMenu->addAction("Dump all data to JSON...");
+    allDataAct_->setShortcut(QKeySequence("Ctrl+Shift+J"));
+    allDataAct_->setToolTip("Every gathered record: machine, PE, APIs, trace, strings, files, registry, analysis");
+    allDataMemoryAct_ = fileMenu->addAction("Dump all data + guest memory to JSON...");
+    connect(allDataAct_, &QAction::triggered, this, [this] { exportAllData(false); });
+    connect(allDataMemoryAct_, &QAction::triggered, this, [this] { exportAllData(true); });
+    fileMenu->addSeparator();
     auto* exitAct = fileMenu->addAction("Exit");
     exitAct->setShortcut(QKeySequence::Quit);
     connect(exitAct, &QAction::triggered, this, &QWidget::close);
@@ -453,6 +460,7 @@ void MainWindow::connectWorker()
     connect(worker_, &EmulatorWorker::memoryReadReady, this, &MainWindow::onMemoryRead);
     connect(worker_, &EmulatorWorker::memoryMapReady, this, &MainWindow::onMemoryMap);
     connect(worker_, &EmulatorWorker::logMessage, this, &MainWindow::onLogMessage);
+    connect(worker_, &EmulatorWorker::allDataDumped, this, &MainWindow::onAllDataDumped);
     connect(worker_, &EmulatorWorker::apiDumpReady,
             apicalls_, &ApiCallsTab::setDumpResult);
 
@@ -553,6 +561,8 @@ void MainWindow::openSample(const QString& path)
     iocs_.clear();
     apiStats_.clear();
     regions_.clear();
+    sampleInfo_ = SampleInfo{};
+    pushAnalysisData();
 
     breakpoints_.clear();
     loadBreakpoints(path);
@@ -743,12 +753,14 @@ void MainWindow::onIocs(const QVector<IocRecord>& iocs)
     iocs_ = iocs;
     analysis_->setIocs(iocs);
     iocChip_->setText(QString("IOCs %1").arg(iocs_.size()));
+    pushAnalysisData();
 }
 
 void MainWindow::onApiStats(const QVector<ApiStat>& stats)
 {
     apiStats_ = stats;
     analysis_->setApiStats(stats);
+    pushAnalysisData();
 }
 
 void MainWindow::onSampleInfo(const SampleInfo& info)
@@ -759,6 +771,7 @@ void MainWindow::onSampleInfo(const SampleInfo& info)
         hashChip_->setText("sha256 " + info.sha256.left(12) + "…");
         hashChip_->setToolTip(info.sha256);
     }
+    pushAnalysisData();
 }
 
 void MainWindow::onAnalysisStatus(const QString& text)
@@ -874,6 +887,8 @@ void MainWindow::updateActions()
     clearBreakAct_->setEnabled(!breakpoints_.isEmpty());
     reportMdAct_->setEnabled(loaded_);
     reportJsonAct_->setEnabled(loaded_);
+    if (allDataAct_) allDataAct_->setEnabled(loaded_);
+    if (allDataMemoryAct_) allDataMemoryAct_->setEnabled(loaded_);
     runAct_->setChecked(running_);
     runAct_->setText(running_ ? "Pause" : "Run");
 
@@ -1071,6 +1086,10 @@ void MainWindow::buildPaletteCommands()
     add("export-md", "Export Markdown report", "Hashes, IOCs, APIs, strings, memory map",
         "Ctrl+E");
     add("export-json", "Export JSON report", "Machine-readable analysis snapshot", "");
+    add("dump-all", "Dump all data to JSON",
+        "Machine, PE, APIs, trace, strings, files, registry, analysis", "Ctrl+Shift+J");
+    add("dump-all-mem", "Dump all data + guest memory",
+        "Same dump with base64 bytes for every mapped region", "");
     add("theme", "Toggle theme", themeValue_ ? "Switch to dark" : "Switch to light", "");
     add("copy-hash", "Copy SHA-256", sampleInfo_.sha256.left(24), "");
     add("clear", "Clear views", "Disassembly, API calls, strings, console, analysis",
@@ -1109,6 +1128,8 @@ void MainWindow::onPaletteChosen(int index)
     } else if (id == "go-rip") goToMemory(lastSnapshot_.rip);
     else if (id == "export-md") exportReport(false);
     else if (id == "export-json") exportReport(true);
+    else if (id == "dump-all") exportAllData(false);
+    else if (id == "dump-all-mem") exportAllData(true);
     else if (id == "theme") applyTheme(themeValue_ ? 0 : 1);
     else if (id == "copy-hash") {
         if (!sampleInfo_.sha256.isEmpty()) {
@@ -1169,6 +1190,139 @@ void MainWindow::exportReport(bool json)
     } else {
         setStatus("Failed to write report to " + path, "#e06c75");
     }
+}
+
+QJsonObject MainWindow::buildAnalysisJson() const
+{
+    QJsonObject analysis;
+    QJsonObject sample;
+    sample["path"] = sampleInfo_.path;
+    sample["sha256"] = sampleInfo_.sha256;
+    sample["md5"] = sampleInfo_.md5;
+    sample["size"] = (double)sampleInfo_.size;
+    sample["entropy"] = sampleInfo_.entropy;
+    sample["machine"] = sampleInfo_.machine;
+    sample["image_base"] = hexAddr(sampleInfo_.imageBase);
+    sample["entry_point"] = hexAddr(sampleInfo_.entryPoint);
+    sample["sections"] = (double)sampleInfo_.sections;
+    sample["section_details"] = QJsonArray::fromStringList(sampleInfo_.sectionDetails);
+    analysis["sample_info"] = sample;
+
+    QJsonArray iocs;
+    for (const IocRecord& ioc : iocs_) {
+        QJsonObject o;
+        o["kind"] = ioc.kind;
+        o["value"] = ioc.value;
+        o["address"] = hexAddr(ioc.addr);
+        o["hits"] = (double)ioc.hits;
+        iocs.append(o);
+    }
+    analysis["iocs"] = iocs;
+
+    QJsonArray apiStats;
+    for (const ApiStat& stat : apiStats_) {
+        QJsonObject o;
+        o["module"] = stat.module;
+        o["name"] = stat.name;
+        o["count"] = (double)stat.count;
+        apiStats.append(o);
+    }
+    analysis["api_stats"] = apiStats;
+    return analysis;
+}
+
+void MainWindow::pushAnalysisData()
+{
+    if (!worker_) return;
+    QMetaObject::invokeMethod(worker_, "setAnalysisData", Qt::QueuedConnection,
+                              Q_ARG(QJsonObject, buildAnalysisJson()));
+}
+
+void MainWindow::onAllDataDumped(const QString& path, bool ok, const QString& message)
+{
+    if (ok) setStatus("Full JSON dump: " + message + " -> " + path, "#98c379");
+    else setStatus("Full JSON dump failed: " + message, "#e06c75");
+}
+
+void MainWindow::exportAllData(bool includeMemory)
+{
+    if (!loaded_ || !worker_) return;
+    const QString suffix = includeMemory ? "_all_mem.json" : "_all.json";
+    const QString suggested = QFileInfo(currentPath_).completeBaseName() + suffix;
+    QString path = QFileDialog::getSaveFileName(
+        this, "Dump all gathered data to JSON", suggested,
+        "JSON dump (*.json);;All files (*)");
+    if (path.isEmpty()) return;
+    if (!path.endsWith(".json", Qt::CaseInsensitive)) path += ".json";
+    dumpAllDataTo(path, includeMemory);
+}
+
+void MainWindow::dumpAllDataTo(const QString& path, bool includeMemory)
+{
+    if (!loaded_ || !worker_ || path.isEmpty()) return;
+
+    QJsonObject extras;
+    extras["analysis"] = buildAnalysisJson();
+
+    QJsonObject ui;
+    ui["theme"] = themeValue_ == 1 ? "light" : "dark";
+    ui["state"] = stateLabel_->text();
+    ui["current_path"] = currentPath_;
+    ui["quick_filter"] = quickFilter_->text();
+    QJsonArray breakpoints;
+    for (quint64 address : breakpoints_) breakpoints.append(hexAddr(address));
+    ui["breakpoints"] = breakpoints;
+    QJsonArray console;
+    for (const QString& line : consoleLines_) console.append(line);
+    ui["console"] = console;
+    QJsonArray recent;
+    QSettings settings;
+    for (const QString& path : settings.value("recentSamples").toStringList())
+        recent.append(path);
+    ui["recent_samples"] = recent;
+
+    QJsonArray disasm;
+    for (const TraceRecord& record : disasm_->allRecords()) {
+        QJsonObject o;
+        o["seq"] = (double)record.seq;
+        o["rip"] = hexAddr(record.rip);
+        o["text"] = record.text;
+        disasm.append(o);
+    }
+    ui["disassembly_view"] = disasm;
+
+    QJsonArray apiTable;
+    for (const ApiRecord& record : apicalls_->allRecords()) {
+        QJsonObject o;
+        o["seq"] = (double)record.seq;
+        o["tick"] = (double)record.tick;
+        o["tid"] = record.tid;
+        o["module"] = record.module;
+        o["name"] = record.name;
+        o["args"] = record.args;
+        o["result"] = record.result;
+        o["unimplemented"] = record.unimplemented;
+        apiTable.append(o);
+    }
+    ui["api_table"] = apiTable;
+
+    QJsonArray stringsView;
+    for (const StringRecord& record : strings_->allStrings()) {
+        QJsonObject o;
+        o["address"] = hexAddr(record.addr);
+        o["type"] = record.wide ? "utf16" : "ascii";
+        o["text"] = record.text;
+        stringsView.append(o);
+    }
+    ui["strings_view"] = stringsView;
+    extras["ui"] = ui;
+
+    setStatus("Writing full JSON dump" + QString(includeMemory ? " (with memory)" : "") +
+                  " to " + path + "...", "#e5c07b");
+    QMetaObject::invokeMethod(worker_, "writeAllData", Qt::QueuedConnection,
+                              Q_ARG(QString, path),
+                              Q_ARG(bool, includeMemory),
+                              Q_ARG(QJsonObject, extras));
 }
 
 QMenu* MainWindow::buildApiMenu(int row)

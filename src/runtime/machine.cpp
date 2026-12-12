@@ -1553,6 +1553,23 @@ std::vector<ApiCallRecord> Machine::recentApiCalls(size_t maxEntries) const
     return out;
 }
 
+std::vector<TraceEntry> Machine::traceSnapshot() const
+{
+    std::vector<TraceEntry> out;
+    out.assign(traceHistory_.begin(), traceHistory_.end());
+    return out;
+}
+
+std::vector<ApiCallRecord> Machine::allApiCalls() const
+{
+    return apiLog_;
+}
+
+std::vector<GuestThread> Machine::threadsSnapshot() const
+{
+    return threads_;
+}
+
 std::vector<Machine::ModuleInfo> Machine::modulesSnapshot() const
 {
     std::vector<ModuleInfo> out;

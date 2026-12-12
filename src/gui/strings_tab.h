@@ -15,6 +15,7 @@ public:
     void setStrings(const QVector<StringRecord>& strings);
     void clearAll();
     void setFilterText(const QString& text);
+    QVector<StringRecord> allStrings() const { return strings_; }
 
 signals:
     void refreshRequested();

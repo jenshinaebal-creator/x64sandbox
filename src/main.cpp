@@ -191,6 +191,8 @@ int main(int argc, char** argv)
         else if (a == "--screenshot" && i + 1 < argc) screenshot = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--net-response" && i + 1 < argc) netResponse = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--break" && i + 1 < argc) breakAddress = QString::fromLocal8Bit(argv[++i]);
+        else if (a == "--dump-all" && i + 1 < argc) dumpAllPath = QString::fromLocal8Bit(argv[++i]);
+        else if (a == "--dump-all-memory") dumpAllMemory = true;
         else if (a == "--tab" && i + 1 < argc) tabIndex = QString::fromLocal8Bit(argv[++i]).toInt();
         else if (a == "--api-menu-row" && i + 1 < argc)
             apiMenuRow = QString::fromLocal8Bit(argv[++i]).toInt();
@@ -240,6 +242,12 @@ int main(int argc, char** argv)
             window.grab().save(screenshot);
             QApplication::quit();
         });
+    }
+    if (!dumpAllPath.isEmpty()) {
+        QTimer::singleShot(4000, &window, [&window, dumpAllPath, dumpAllMemory] {
+            window.dumpAllDataTo(dumpAllPath, dumpAllMemory);
+        });
+        QTimer::singleShot(7000, qApp, &QCoreApplication::quit);
     }
     return app.exec();
 }
