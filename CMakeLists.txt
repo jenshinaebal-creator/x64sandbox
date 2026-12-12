@@ -57,4 +57,20 @@ else()
     target_compile_options(x64sandbox PRIVATE -Wall -Wextra -Wno-unused-parameter -fno-exceptions)
 endif()
 
+# Headless CPU regression suite: control flow, flags, high-byte registers,
+# packed shifts, SSE4.2/BMI and x87 compare state.
+add_executable(cpu_tests
+    tests/cpu_control_flow.cpp
+    src/common/memory.cpp
+    src/cpu/cpu.cpp
+    src/cpu/cpu_sse.cpp
+    src/cpu/cpu_avx.cpp
+)
+target_include_directories(cpu_tests PRIVATE src)
+if(MSVC)
+    target_compile_options(cpu_tests PRIVATE /W4 /permissive- /EHs-c-)
+else()
+    target_compile_options(cpu_tests PRIVATE -Wall -Wextra -Wno-unused-parameter -fno-exceptions)
+endif()
+
 install(TARGETS x64sandbox RUNTIME DESTINATION bin)

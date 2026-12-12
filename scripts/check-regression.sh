@@ -11,6 +11,7 @@ declare -A expected=(
   [decrypt.exe]=0
   [mapping.exe]=0
   [xlat.exe]=15
+  [avx.exe]=0
   [anti_vm.exe]=0
 )
 

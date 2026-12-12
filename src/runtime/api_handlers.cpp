@@ -127,6 +127,14 @@ u64 writeFileCommon(Machine& m, u64 hFile, u64 buffer, u32 toWrite, u64 bytesWri
         setLastError(m, ERROR_SUCCESS);
         return 1;
     }
+    // Guest-controlled file offsets and lengths must not become host
+    // allocations or wild pointers.
+    constexpr u64 kMaxFile = 64ull * 1024 * 1024;
+    if (h->pos > kMaxFile || toWrite > kMaxFile || h->pos + toWrite < h->pos) {
+        if (bytesWrittenPtr) writeVal<u32>(m, bytesWrittenPtr, 0);
+        setLastError(m, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     std::vector<u8> data = fileBytes(m, *h);
     u64 end = h->pos + toWrite;
     if (end > data.size()) data.resize((size_t)end);
@@ -299,8 +307,8 @@ u64 waitCommon(Machine& m, u64 handle, u32 timeoutMs)
     }
     bool ready = h->signalled;
     if (h->type == HandleInfo::Thread && (u32)h->tid != m.currentThreadId()) {
-        bool exited = m.runThreadUntilExit((u32)h->tid);
-        ready = exited;
+        if (timeoutMs == 0) ready = !m.threadAlive((u32)h->tid);
+        else ready = m.runThreadUntilExit((u32)h->tid);
     }
     if (ready) return WAIT_OBJECT_0;
     if (timeoutMs == 0) return WAIT_TIMEOUT;
@@ -313,27 +321,25 @@ u64 waitCommon(Machine& m, u64 handle, u32 timeoutMs)
 void fillVersionInfo(Machine& m, u64 ptr, u32 size, bool wide)
 {
     if (!ptr) return;
-    u32 cap = size ? size : (wide ? 284 : 284);
+    // OSVERSIONINFO{A,W}: 0x94/0x114. The EX tail (service pack, suite,
+    // product type) lives at 0x94/0x114 and extends to 0x9C/0x11C.
+    const u32 plain = wide ? 0x114u : 0x94u;
+    const u32 ex = wide ? 0x11Cu : 0x9Cu;
+    u32 cap = size ? std::min<u32>(size, ex) : ex;
     if (cap > 0x400) cap = 0x400;
     m.memory().zero(ptr, cap);
-    m.memory().write<u32>(ptr + 0x00, size);
+    m.memory().write<u32>(ptr + 0x00, size ? size : ex);
     m.memory().write<u32>(ptr + 0x04, 10);
     m.memory().write<u32>(ptr + 0x08, 0);
     m.memory().write<u32>(ptr + 0x0C, 19045);
     m.memory().write<u32>(ptr + 0x10, 2);
-    if (wide) {
-        // szCSDVersion is WCHAR[128] at 0x14; zero is fine.
-        m.memory().write<u16>(ptr + 0x114, 0);
-        m.memory().write<u16>(ptr + 0x116, 0);
-        m.memory().write<u16>(ptr + 0x118, 0x0100);
-        m.memory().write<u8>(ptr + 0x11A, 1);
-        m.memory().write<u8>(ptr + 0x11B, 0);
-    } else {
-        m.memory().write<u16>(ptr + 0x114, 0);
-        m.memory().write<u16>(ptr + 0x116, 0);
-        m.memory().write<u16>(ptr + 0x118, 0x0100);
-        m.memory().write<u8>(ptr + 0x11A, 1);
-        m.memory().write<u8>(ptr + 0x11B, 0);
+    if (size >= (plain + 8)) {
+        const u32 off = plain;
+        m.memory().write<u16>(ptr + off, 0);
+        m.memory().write<u16>(ptr + off + 2, 0);
+        m.memory().write<u16>(ptr + off + 4, 0x0100);
+        m.memory().write<u8>(ptr + off + 6, 1);
+        m.memory().write<u8>(ptr + off + 7, 0);
     }
 }
 
@@ -347,6 +353,10 @@ void register_kernel32_anon(ApiRegistry& r)
     };
 
     add("GetLastError", {}, [](Machine& m, const u64*) -> u64 {
+        const u64 teb = m.teb();
+        u32 err = 0;
+        if (teb && m.memory().read<u32>(teb + (m.is64() ? 0x68 : 0x34), err))
+            return err;
         return m.env().lastError();
     });
     add("SetLastError", {{"dwErrCode", ArgKind::Hex}}, [](Machine& m, const u64* a) -> u64 {
@@ -619,9 +629,10 @@ void register_kernel32_anon(ApiRegistry& r)
     add("GetExitCodeThread",
         {{"hThread", ArgKind::Handle}, {"lpExitCode", ArgKind::Pointer}},
         [](Machine& m, const u64* a) -> u64 {
-            u32 code = STILL_ACTIVE;
+            u32 code = 259; // STILL_ACTIVE
             HandleInfo* h = m.env().getHandle(a[0]);
-            if (h && a[1]) writeVal<u32>(m, a[1], code);
+            if (h && h->type == HandleInfo::Thread) code = m.threadExitCode((u32)h->tid);
+            if (a[1]) writeVal<u32>(m, a[1], code);
             return 1;
         }, true);
     add("SetThreadPriority", {{"hThread", ArgKind::Handle}, {"nPriority", ArgKind::Decimal}},
@@ -956,13 +967,19 @@ void register_kernel32_anon(ApiRegistry& r)
     add("CreateDirectoryA", {{"lpPathName", ArgKind::AnsiString},
                              {"lpSecurityAttributes", ArgKind::Pointer}},
         [](Machine& m, const u64* a) -> u64 {
-            m.env().createDirectory(ansiArg(m, a[0]));
+            if (!m.env().createDirectory(ansiArg(m, a[0]))) {
+                setLastError(m, 183); // ERROR_ALREADY_EXISTS
+                return 0;
+            }
             return 1;
         }, true);
     add("CreateDirectoryW", {{"lpPathName", ArgKind::WideString},
                              {"lpSecurityAttributes", ArgKind::Pointer}},
         [](Machine& m, const u64* a) -> u64 {
-            m.env().createDirectory(wideArg(m, a[0]));
+            if (!m.env().createDirectory(wideArg(m, a[0]))) {
+                setLastError(m, 183);
+                return 0;
+            }
             return 1;
         }, true);
     add("RemoveDirectoryA", {{"lpPathName", ArgKind::AnsiString}},
@@ -1543,6 +1560,7 @@ void register_kernel32_anon(ApiRegistry& r)
     add("HeapReAlloc", {{"hHeap", ArgKind::Handle}, {"dwFlags", ArgKind::Hex},
                         {"lpMem", ArgKind::Pointer}, {"dwBytes", ArgKind::SizeArg}},
         [](Machine& m, const u64* a) -> u64 {
+            if (a[3] > 64 * 1024 * 1024) return 0;
             u64 p = heapAllocCommon(m, a[0], a[3]);
             if (p && a[2]) {
                 std::vector<u8> tmp(a[3]);
@@ -1758,7 +1776,7 @@ void register_kernel32_anon(ApiRegistry& r)
             return 1;
         }, true);
     add("GetVersion", {}, [](Machine&, const u64*) -> u64 {
-        return 0x4A5D000Au;
+        return 0x4A65000Au;
     });
     add("GetVersionExA", {{"lpVersionInformation", ArgKind::Pointer}},
         [](Machine& m, const u64* a) -> u64 {
@@ -2048,6 +2066,17 @@ void register_kernel32_anon(ApiRegistry& r)
             write_ansi_string(m, a[0], s, (size_t)a[2]);
             return a[0];
         });
+    add("lstrcpynW",
+        {{"lpString1", ArgKind::OutputWide}, {"lpString2", ArgKind::WideString},
+         {"iMaxLength", ArgKind::Decimal}},
+        [](Machine& m, const u64* a) -> u64 {
+            if (!a[0]) return 0;
+            size_t cap = (size_t)(u32)a[2];
+            if (!cap) return a[0];
+            std::string s = a[1] ? wideArg(m, a[1]) : std::string();
+            write_wide_string(m, a[0], s, cap);
+            return a[0];
+        });
     add("MultiByteToWideChar",
         {{"CodePage", ArgKind::Decimal}, {"dwFlags", ArgKind::Hex},
          {"lpMultiByteStr", ArgKind::AnsiString}, {"cbMultiByte", ArgKind::Decimal},
@@ -2056,6 +2085,7 @@ void register_kernel32_anon(ApiRegistry& r)
             std::string s;
             if (a[3] == 0xFFFFFFFFull) s = ansiArg(m, a[2]);
             else {
+                if (a[3] > 16 * 1024 * 1024) return 0;
                 s.resize((size_t)a[3]);
                 if (a[3]) m.memory().read(a[2], s.data(), (size_t)a[3]);
             }
@@ -3221,10 +3251,14 @@ void register_advapi32_anon(ApiRegistry& r)
          {"lpdwDisposition", ArgKind::Pointer}},
         [](Machine& m, const u64* a) -> u64 {
             std::string base = regBaseFromHandle(m, a[0]);
+            const std::string sub = ansiArg(m, a[1]);
+            std::string candidate = base;
+            if (!sub.empty()) candidate += (candidate.empty() || candidate.back() == '\\') ? sub : ("\\" + sub);
+            const bool existed = m.env().regKeyExists(candidate);
             std::string full;
-            m.env().regCreateKey(base, ansiArg(m, a[1]), full);
+            m.env().regCreateKey(base, sub, full);
             if (a[7]) writeVal<u64>(m, a[7], allocRegistryHandle(m, full));
-            if (a[8]) writeVal<u32>(m, a[8], 1);
+            if (a[8]) writeVal<u32>(m, a[8], existed ? 2u : 1u);
             return ERROR_SUCCESS;
         });
     add("RegCreateKeyExW",
@@ -3235,10 +3269,14 @@ void register_advapi32_anon(ApiRegistry& r)
          {"lpdwDisposition", ArgKind::Pointer}},
         [](Machine& m, const u64* a) -> u64 {
             std::string base = regBaseFromHandle(m, a[0]);
+            const std::string sub = wideArg(m, a[1]);
+            std::string candidate = base;
+            if (!sub.empty()) candidate += (candidate.empty() || candidate.back() == '\\') ? sub : ("\\" + sub);
+            const bool existed = m.env().regKeyExists(candidate);
             std::string full;
-            m.env().regCreateKey(base, wideArg(m, a[1]), full);
+            m.env().regCreateKey(base, sub, full);
             if (a[7]) writeVal<u64>(m, a[7], allocRegistryHandle(m, full));
-            if (a[8]) writeVal<u32>(m, a[8], 1);
+            if (a[8]) writeVal<u32>(m, a[8], existed ? 2u : 1u);
             return ERROR_SUCCESS;
         });
     add("RegCloseKey", {{"hKey", ArgKind::Handle}},
@@ -3309,9 +3347,14 @@ void register_advapi32_anon(ApiRegistry& r)
             std::string key = regBaseFromHandle(m, a[0]);
             RegValue v;
             v.type = (u32)a[3];
-            size_t n = (size_t)a[5];
+            // cbData is a DWORD; the upper half of the stack slot is not
+            // guaranteed to be written by the caller on x64.
+            size_t n = (size_t)(u32)a[5];
+            // A malformed or hostile cbData must not turn into an allocation.
+            if (n > 16 * 1024 * 1024) return ERROR_INVALID_PARAMETER;
             std::vector<u8> tmp(n);
-            if (n && a[4]) m.memory().read(a[4], tmp.data(), n);
+            if (n && (!a[4] || !m.memory().read(a[4], tmp.data(), n)))
+                return ERROR_INVALID_PARAMETER;
             v.data.assign((char*)tmp.data(), tmp.size());
             if ((v.type == REG_SZ || v.type == REG_EXPAND_SZ) &&
                 (v.data.empty() || v.data.back() != '\0'))
@@ -3327,9 +3370,11 @@ void register_advapi32_anon(ApiRegistry& r)
             std::string key = regBaseFromHandle(m, a[0]);
             RegValue v;
             v.type = (u32)a[3];
-            size_t n = (size_t)a[5];
+            size_t n = (size_t)(u32)a[5];
+            if (n > 16 * 1024 * 1024) return ERROR_INVALID_PARAMETER;
             std::vector<u8> tmp(n);
-            if (n && a[4]) m.memory().read(a[4], tmp.data(), n);
+            if (n && (!a[4] || !m.memory().read(a[4], tmp.data(), n)))
+                return ERROR_INVALID_PARAMETER;
             v.data.assign((char*)tmp.data(), tmp.size());
             if ((v.type == REG_SZ || v.type == REG_EXPAND_SZ) &&
                 (v.data.empty() || v.data.back() != '\0'))
@@ -3394,6 +3439,95 @@ void register_advapi32_anon(ApiRegistry& r)
             if (!m.env().regOpenKey(key, sub, full)) return ERROR_FILE_NOT_FOUND;
             return m.env().regDeleteKey(full) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
         });
+    add("RegEnumKeyExW",
+        {{"hKey", ArgKind::Handle}, {"dwIndex", ArgKind::Decimal},
+         {"lpName", ArgKind::OutputWide}, {"lpcchName", ArgKind::OutSize},
+         {"lpReserved", ArgKind::Pointer}, {"lpClass", ArgKind::OutputWide},
+         {"lpcchClass", ArgKind::Pointer}, {"lpftLastWriteTime", ArgKind::Pointer}},
+        [](Machine& m, const u64* a) -> u64 {
+            std::string key = regBaseFromHandle(m, a[0]);
+            auto keys = m.env().regEnumKeys(key);
+            if (a[1] >= keys.size()) return ERROR_NO_MORE_ITEMS;
+            const std::string& name = keys[(size_t)a[1]];
+            u32 cap = 0;
+            if (a[3]) m.memory().read(a[3], cap);
+            if (a[2]) {
+                write_wide_string(m, a[2], name, cap);
+                if (a[3]) writeVal<u32>(m, a[3], (u32)utf8_to_utf16(name).size());
+            }
+            return ERROR_SUCCESS;
+        });
+    add("RegEnumKeyW",
+        {{"hKey", ArgKind::Handle}, {"dwIndex", ArgKind::Decimal},
+         {"lpName", ArgKind::OutputWide}, {"cchName", ArgKind::OutSize}},
+        [](Machine& m, const u64* a) -> u64 {
+            std::string key = regBaseFromHandle(m, a[0]);
+            auto keys = m.env().regEnumKeys(key);
+            if (a[1] >= keys.size()) return ERROR_NO_MORE_ITEMS;
+            const std::string& name = keys[(size_t)a[1]];
+            u32 cap = 0;
+            if (a[3]) m.memory().read(a[3], cap);
+            if (a[2]) write_wide_string(m, a[2], name, cap);
+            return ERROR_SUCCESS;
+        });
+    add("RegEnumValueW",
+        {{"hKey", ArgKind::Handle}, {"dwIndex", ArgKind::Decimal},
+         {"lpValueName", ArgKind::OutputWide}, {"lpcchValueName", ArgKind::OutSize},
+         {"lpReserved", ArgKind::Pointer}, {"lpType", ArgKind::Pointer},
+         {"lpData", ArgKind::OutputBuffer, 7}, {"lpcbData", ArgKind::OutSize}},
+        [](Machine& m, const u64* a) -> u64 {
+            std::string key = regBaseFromHandle(m, a[0]);
+            auto vals = m.env().regEnumValues(key);
+            if (a[1] >= vals.size()) return ERROR_NO_MORE_ITEMS;
+            const auto& [name, val] = vals[(size_t)a[1]];
+            u32 nameCap = 0;
+            if (a[3]) m.memory().read(a[3], nameCap);
+            if (a[2]) {
+                write_wide_string(m, a[2], name, nameCap);
+                if (a[3]) writeVal<u32>(m, a[3], (u32)utf8_to_utf16(name).size());
+            }
+            if (a[5]) writeVal<u32>(m, a[5], val.type);
+            u32 dataCap = 0;
+            if (a[7]) m.memory().read(a[7], dataCap);
+            if (a[6]) {
+                size_t n = std::min<size_t>(dataCap, val.data.size());
+                if (n) m.memory().write(a[6], val.data.data(), n);
+            }
+            if (a[7]) writeVal<u32>(m, a[7], (u32)val.data.size());
+            return ERROR_SUCCESS;
+        });
+    add("RegDeleteValueW", {{"hKey", ArgKind::Handle}, {"lpValueName", ArgKind::WideString}},
+        [](Machine& m, const u64* a) -> u64 {
+            std::string key = regBaseFromHandle(m, a[0]);
+            return m.env().regDeleteValue(key, wideArg(m, a[1])) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
+        });
+    add("RegDeleteKeyW", {{"hKey", ArgKind::Handle}, {"lpSubKey", ArgKind::WideString}},
+        [](Machine& m, const u64* a) -> u64 {
+            std::string key = regBaseFromHandle(m, a[0]);
+            std::string sub = wideArg(m, a[1]);
+            std::string full;
+            if (!m.env().regOpenKey(key, sub, full)) return ERROR_FILE_NOT_FOUND;
+            return m.env().regDeleteKey(full) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
+        });
+    add("RegQueryInfoKeyW",
+        {{"hKey", ArgKind::Handle}, {"lpClass", ArgKind::OutputWide},
+         {"lpcchClass", ArgKind::Pointer}, {"lpReserved", ArgKind::Pointer},
+         {"lpcSubKeys", ArgKind::Pointer}, {"lpcbMaxSubKeyLen", ArgKind::Pointer},
+         {"lpcbMaxClassLen", ArgKind::Pointer}, {"lpcValues", ArgKind::Pointer},
+         {"lpcbMaxValueNameLen", ArgKind::Pointer}, {"lpcbMaxValueLen", ArgKind::Pointer},
+         {"lpcbSecurityDescriptor", ArgKind::Pointer}, {"lpftLastWriteTime", ArgKind::Pointer}},
+        [](Machine& m, const u64* a) -> u64 {
+            std::string key = regBaseFromHandle(m, a[0]);
+            auto keys = m.env().regEnumKeys(key);
+            auto vals = m.env().regEnumValues(key);
+            if (a[4]) writeVal<u32>(m, a[4], (u32)keys.size());
+            if (a[5]) writeVal<u32>(m, a[5], 32);
+            if (a[7]) writeVal<u32>(m, a[7], (u32)vals.size());
+            if (a[8]) writeVal<u32>(m, a[8], 64);
+            if (a[9]) writeVal<u32>(m, a[9], 1024);
+            return ERROR_SUCCESS;
+        });
+
     add("RegQueryInfoKeyA",
         {{"hKey", ArgKind::Handle}, {"lpClass", ArgKind::OutputAnsi},
          {"lpcchClass", ArgKind::Pointer}, {"lpReserved", ArgKind::Pointer},
@@ -3507,7 +3641,8 @@ void register_advapi32_anon(ApiRegistry& r)
         {{"hProv", ArgKind::Handle}, {"dwLen", ArgKind::Decimal},
          {"pbBuffer", ArgKind::OutputBuffer}},
         [](Machine& m, const u64* a) -> u64 {
-            size_t n = (size_t)a[1];
+            size_t n = (size_t)(u32)a[1];
+            if (n > 1024 * 1024) return 0;
             std::vector<u8> tmp(n);
             for (size_t i = 0; i < n; i++) tmp[i] = (u8)(rand() ^ (rand() >> 8));
             if (a[2] && n) m.memory().write(a[2], tmp.data(), n);
@@ -3538,7 +3673,8 @@ void register_advapi32_anon(ApiRegistry& r)
     add("SystemFunction036", {{"RandomBuffer", ArgKind::OutputBuffer},
                               {"RandomBufferLength", ArgKind::Decimal}},
         [](Machine& m, const u64* a) -> u64 {
-            size_t n = (size_t)a[1];
+            size_t n = (size_t)(u32)a[1];
+            if (n > 1024 * 1024) return 0;
             std::vector<u8> tmp(n);
             for (size_t i = 0; i < n; i++) tmp[i] = (u8)(rand() ^ (rand() >> 8));
             if (a[0] && n) m.memory().write(a[0], tmp.data(), n);
@@ -3552,7 +3688,8 @@ void register_advapi32_anon(ApiRegistry& r)
     add("RtlGenRandom", {{"RandomBuffer", ArgKind::OutputBuffer},
                          {"RandomBufferLength", ArgKind::Decimal}},
         [](Machine& m, const u64* a) -> u64 {
-            size_t n = (size_t)a[1];
+            size_t n = (size_t)(u32)a[1];
+            if (n > 1024 * 1024) return 0;
             std::vector<u8> tmp(n);
             for (size_t i = 0; i < n; i++) tmp[i] = (u8)(rand() ^ (rand() >> 8));
             if (a[0] && n) m.memory().write(a[0], tmp.data(), n);

@@ -112,7 +112,7 @@ private:
     std::string currentDir_ = "C:\\Users\\david\\Desktop";
     std::map<u64, HandleInfo> handles_;
     std::map<u64, std::string> closedDescriptions_;
-    u64 nextHandle_ = 0x1A0;
+    u64 nextHandle_ = 0x210;
     u32 lastError_ = 0;
     u64 pidCounter_ = 1000;
     u64 tidCounter_ = 2000;

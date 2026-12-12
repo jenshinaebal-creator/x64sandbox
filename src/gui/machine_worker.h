@@ -42,6 +42,8 @@ public slots:
     void appendLog(const QString& level, const QString& text);
     void setBreakpoints(const QVector<quint64>& addresses);
     void setSpeedPercent(int percent);
+    // Total guest instructions allowed for the current sample. 0 = unlimited.
+    void setInstructionLimit(quint64 limit);
     void writeAllData(const QString& path, bool includeMemory, const QJsonObject& extras);
     void setAnalysisData(const QJsonObject& analysis);
     void dumpApiCall(quint64 seq, const QString& path, int argIndex,
@@ -101,6 +103,7 @@ private:
     bool initialized_ = false;
     bool pendingStepUpdate_ = false;
     int speedPercent_ = 100;
+    quint64 instructionLimit_ = 0;
     QSet<quint64> breakpoints_;
     qint64 lastSnapshotMs_ = 0;
     qint64 lastStringsMs_ = 0;

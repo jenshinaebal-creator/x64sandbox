@@ -37,6 +37,10 @@ std::string pathBasename(const std::string& p)
 // generic "#19" stub.
 std::string ordinalImportName(const std::string& module, u16 ordinal)
 {
+    if (module == "shlwapi.dll") {
+        if (ordinal == 437) return "IsOS";
+        return {};
+    }
     if (module != "ws2_32.dll") return {};
     switch (ordinal) {
     case 1: return "accept";
@@ -93,6 +97,7 @@ Machine::Machine() : cpu_(mem_)
     cpu_.trace = true;
     cpu_.onApiStub = [this](u64 addr) { return handleStub(addr); };
     cpu_.onSyscall = [this](u32 ssn) { handleSyscall(ssn); };
+    cpu_.onInt2e = [this](u32 ssn) { handleInt2e(ssn); };
     cpu_.onRdtsc = [this]() { return rdtsc(); };
     cpu_.onCpuid = [this](u32 leaf, u32 sub, u32& a, u32& b, u32& c, u32& d) {
         cpuid_spoof(profile_, leaf, sub, a, b, c, d);
@@ -139,6 +144,7 @@ bool Machine::load(const std::string& path, std::string& err)
     heapBump_ = 0;
     processHeapHandle_ = 0;
     tebArenaNext_ = TEB_ARENA;
+    tlsIndexAssigned_ = false;
 
     if (!PeLoader::parseFile(path, image_, err)) return false;
     is64_ = image_.is64;
@@ -330,6 +336,13 @@ std::string Machine::stubKey(const std::string& module, const std::string& name)
 u64 Machine::addStub(FakeModule& mod, const std::string& funcName, u16 ordinal)
 {
     std::string key = funcName.empty() ? ("#" + std::to_string(ordinal)) : funcName;
+    // GetProcAddress(h, MAKEINTRESOURCE(n)) arrives as "#n"; give known
+    // ordinals their real name so the registry can find a handler.
+    if (!funcName.empty() && funcName[0] == '#') {
+        const u16 ord = (u16)std::strtoul(funcName.c_str() + 1, nullptr, 10);
+        const std::string mapped = ordinalImportName(mod.name, ord);
+        if (!mapped.empty()) key = mapped;
+    }
     auto it = mod.funcs.find(key);
     if (it != mod.funcs.end()) return it->second;
 
@@ -361,9 +374,38 @@ u64 Machine::addStub(FakeModule& mod, const std::string& funcName, u16 ordinal)
 
 u64 Machine::resolveImport(const std::string& module, const std::string& name, u16 ordinal)
 {
-    std::string modName = canonicalModule(module);
-    FakeModule* mod = ensureModule(modName);
+    const std::string modName = canonicalModule(module);
+    // A dependency shipped next to the sample (or seeded into the sandbox)
+    // is a real PE: map it, run its DllMain, and bind real exports.
+    if (moduleIndex_.find(modName) == moduleIndex_.end() &&
+        !loadingModules_.count(modName)) {
+        const std::string candidates[] = {
+            "C:\\Windows\\System32\\" + modName,
+            "C:\\Users\\" + profile_.userName + "\\Desktop\\" + modName,
+            modName
+        };
+        for (const std::string& path : candidates) {
+            if (!env_.readFile(path)) continue;
+            loadingModules_.insert(modName);
+            u64 loadedBase = 0;
+            std::string err;
+            const bool ok = loadLibraryGuest(path, loadedBase, err);
+            loadingModules_.erase(modName);
+            if (ok) break;
+        }
+    }
+    FakeModule* mod = nullptr;
+    auto mi = moduleIndex_.find(modName);
+    if (mi != moduleIndex_.end()) mod = &modules_[mi->second];
+    else mod = ensureModule(modName);
     if (!mod) return 0;
+
+    if (mod->hasPe) {
+        const u64 real = getProcAddress(mod->base, name.empty()
+                                            ? ("#" + std::to_string(ordinal))
+                                            : name);
+        if (real) return real;
+    }
     std::string func = name;
     if (func.empty()) func = ordinalImportName(modName, ordinal);
     return addStub(*mod, func, ordinal);
@@ -401,8 +443,16 @@ u64 Machine::getProcAddress(u64 moduleBase, const std::string& funcName)
     if (!mod) return 0;
 
     if (mod->hasPe) {
-        const PeExport* ex = PeLoader::findExport(mod->pe, funcName, 0);
-        if (!ex) {
+        u16 ord = 0;
+        bool haveOrd = false;
+        if (!funcName.empty() && funcName[0] == '#') {
+            ord = (u16)std::strtoul(funcName.c_str() + 1, nullptr, 10);
+            haveOrd = true;
+        }
+        const PeExport* ex = haveOrd
+            ? PeLoader::findExport(mod->pe, "", ord)
+            : PeLoader::findExport(mod->pe, funcName, 0);
+        if (!ex && !haveOrd) {
             for (auto& e : mod->pe.exports)
                 if (!e.name.empty() && lower_ascii(e.name) == lower_ascii(funcName)) { ex = &e; break; }
         }
@@ -470,6 +520,20 @@ bool Machine::loadLibraryGuest(const std::string& guestPath, u64& base, std::str
     base = m.base;
     modules_.push_back(std::move(m));
     moduleIndex_[modules_.back().name] = modules_.size() - 1;
+
+    // A guest-loaded DLL runs its TLS callbacks and DllMain(DLL_PROCESS_ATTACH)
+    // before LoadLibrary returns, exactly like the Windows loader.
+    FakeModule& loaded = modules_.back();
+    for (u64 cb : loaded.pe.tlsCallbacks) {
+        bool ok = false;
+        callGuestFunction(cb, {base, 1, 0}, 4000000, &ok);
+        if (!ok) break;
+    }
+    if (loaded.pe.isDll && loaded.entryPoint) {
+        bool ok = false;
+        callGuestFunction(loaded.entryPoint, {base, 1, 0}, 4000000, &ok);
+        (void)ok;
+    }
     return true;
 }
 
@@ -560,7 +624,7 @@ void Machine::buildLdrData()
     ldr_ = PEB_ARENA + 0x1000;
     const int ps = is64_ ? 8 : 4;
     if (is64_) {
-        mem_.write<u32>(ldr_, 0x100);
+        mem_.write<u32>(ldr_, 0x40);
         mem_.write<u8>(ldr_ + 4, 0);
         const u64 headOffs[3] = {0x10, 0x20, 0x30};
         for (u64 h : headOffs) {
@@ -568,7 +632,7 @@ void Machine::buildLdrData()
             mem_.write<u64>(ldr_ + h + 8, ldr_ + h);
         }
     } else {
-        mem_.write<u32>(ldr_, 0x30);
+        mem_.write<u32>(ldr_, 0x24);
         mem_.write<u8>(ldr_ + 4, 0);
         const u64 headOffs[3] = {0x0C, 0x14, 0x1C};
         for (u64 h : headOffs) {
@@ -777,8 +841,9 @@ bool Machine::setupProcess()
 
     // Heap header fields anti-debug checks read.
     mem_.write<u32>(heapHeader_ + 0x00, 0xEEFFEEFFu);
-    mem_.write<u32>(heapHeader_ + 0x70, 0x00000002); // HEAP_GROWABLE
-    mem_.write<u32>(heapHeader_ + 0x74, 0x00000000); // ForceFlags
+    // _HEAP.Flags/ForceFlags are at 0x40/0x44 on x86 and 0x70/0x74 on x64.
+    mem_.write<u32>(heapHeader_ + (is64_ ? 0x70 : 0x40), 0x00000002); // HEAP_GROWABLE
+    mem_.write<u32>(heapHeader_ + (is64_ ? 0x74 : 0x44), 0x00000000); // ForceFlags
     mem_.write<u32>(heapHeader_ + 0x18, 0x00000002);
     processHeap_ = heapHeader_;
 
@@ -805,8 +870,8 @@ bool Machine::setupProcess()
         mem_.write<u32>(peb_ + 0x12C, 6);
         mem_.write<u32>(peb_ + 0x130, 1);
         mem_.write<u32>(peb_ + 0xE8, 1);      // NumberOfHeaps
-        mem_.write<u32>(peb_ + 0xF0, 16);     // MaximumNumberOfHeaps
-        mem_.write<u64>(peb_ + 0xF8, peb_ + 0x600);
+        mem_.write<u32>(peb_ + 0xEC, 16);     // MaximumNumberOfHeaps
+        mem_.write<u64>(peb_ + 0xF0, peb_ + 0x600); // ProcessHeaps
         mem_.write<u64>(peb_ + 0x600, heapHeader_);
         mem_.write<u32>(peb_ + 0x2C0, 1);     // SessionId
     } else {
@@ -946,10 +1011,42 @@ void Machine::buildTeb(u64 teb, u32 tid, u64 stackLow, u64 stackHigh)
     }
 }
 
+void Machine::initStaticTls(u64 teb)
+{
+    if (!teb || !image_.tlsIndexVa || image_.tlsRawEnd <= image_.tlsRawStart) return;
+    const u32 index = 0;
+    if (!tlsIndexAssigned_) {
+        mem_.write<u32>(image_.tlsIndexVa, index);
+        tlsIndexAssigned_ = true;
+    }
+    const u64 rawSize = image_.tlsRawEnd - image_.tlsRawStart;
+    const u64 total = rawSize + image_.tlsZeroFill;
+    u64 block = allocGuest(std::max<u64>(total, 1));
+    if (!block) return;
+    if (rawSize) {
+        std::vector<u8> raw((size_t)rawSize);
+        if (mem_.read(image_.tlsRawStart, raw.data(), raw.size()))
+            mem_.write(block, raw.data(), raw.size());
+    }
+    if (image_.tlsZeroFill) mem_.zero(block + rawSize, image_.tlsZeroFill);
+    const int ps = is64_ ? 8 : 4;
+    u64 array = allocGuest(64ull * ps, false);
+    if (!array) return;
+    mem_.zero(array, 64ull * ps);
+    if (is64_) {
+        mem_.write<u64>(array + index * 8ull, block);
+        mem_.write<u64>(teb + 0x58, array);
+    } else {
+        mem_.write<u32>(array + index * 4ull, (u32)block);
+        mem_.write<u32>(teb + 0x2C, (u32)array);
+    }
+}
+
 void Machine::setupMainStackAndEntry()
 {
     u32 tid = processId_;
     u64 teb = createTeb(tid, stackLow_, stackTop_);
+    initStaticTls(teb);
     GuestThread t;
     t.id = tid;
     t.teb = teb;
@@ -990,8 +1087,25 @@ void Machine::setupMainStackAndEntry()
         }
     } else {
         t.regs.gpr[RSP] = stackTop;
-        if (is64_) mem_.write<u64>(t.regs.gpr[RSP], processSentinel_);
-        else mem_.write<u32>(t.regs.gpr[RSP], (u32)processSentinel_);
+        // A DLL entry point is DllMain: it gets the module handle and
+        // DLL_PROCESS_ATTACH. Without this, a packed DLL stub takes the
+        // "detach" path and jumps into an image that was never unpacked.
+        const bool dllEntry = image_.isDll;
+        if (is64_) {
+            mem_.write<u64>(t.regs.gpr[RSP], processSentinel_);
+            if (dllEntry) {
+                t.regs.gpr[RCX] = imageBase_;
+                t.regs.gpr[RDX] = 1; // DLL_PROCESS_ATTACH
+                t.regs.gpr[R8] = 0;
+            }
+        } else {
+            mem_.write<u32>(t.regs.gpr[RSP], (u32)processSentinel_);
+            if (dllEntry) {
+                mem_.write<u32>(t.regs.gpr[RSP] + 4, (u32)imageBase_);
+                mem_.write<u32>(t.regs.gpr[RSP] + 8, 1);
+                mem_.write<u32>(t.regs.gpr[RSP] + 12, 0);
+            }
+        }
         atMainEntry_ = true;
     }
     threads_.push_back(t);
@@ -1125,6 +1239,7 @@ u64 Machine::createGuestThread(u64 start, u64 param, u64 stackSize, u32& tid, bo
     tid = (u32)env_.nextTid();
     u64 teb = createTeb(tid, stack, top);
     if (!teb) { freeGuest(stack); return 0; }
+    initStaticTls(teb);
 
     GuestThread t;
     t.id = tid;
@@ -1418,13 +1533,27 @@ u64 Machine::callGuestFunction(u64 fn, const std::vector<u64>& args,
     bool savedPending = switchPending_;
     callDepth_++;
 
-    u64 base = (cpu_.r.gpr[RSP] & ~0xFull) - 0x28;
-    mem_.write<u64>(base, guestCallSentinel_);
+    u64 base = 0;
+    if (is64_) {
+        base = (cpu_.r.gpr[RSP] & ~0xFull) - 0x28;
+        mem_.write<u64>(base, guestCallSentinel_);
+        cpu_.r.gpr[RSP] = base;
+        static const int argRegs[4] = {RCX, RDX, R8, R9};
+        for (int i = 0; i < 4; i++)
+            cpu_.r.gpr[argRegs[i]] = i < (int)args.size() ? args[(size_t)i] : 0;
+    } else {
+        // Win32 stdcall: push arguments right-to-left, then the return
+        // sentinel. The callee's ret pops the sentinel.
+        base = (u32)cpu_.r.gpr[RSP] & ~0xFull;
+        for (size_t i = args.size(); i-- > 0;) {
+            base -= 4;
+            mem_.write<u32>(base, (u32)args[i]);
+        }
+        base -= 4;
+        mem_.write<u32>(base, (u32)guestCallSentinel_);
+        cpu_.r.gpr[RSP] = base;
+    }
     u64 retVal = 0;
-    cpu_.r.gpr[RSP] = base;
-    static const int argRegs[4] = {RCX, RDX, R8, R9};
-    for (int i = 0; i < 4; i++)
-        cpu_.r.gpr[argRegs[i]] = i < (int)args.size() ? args[(size_t)i] : 0;
     cpu_.r.rip = fn;
     bool failed = false;
     for (u32 i = 0; i < maxInstructions; i++) {
@@ -1443,6 +1572,20 @@ u64 Machine::callGuestFunction(u64 fn, const std::vector<u64>& args,
     switchPending_ = savedPending;
     if (ok) *ok = !failed;
     return retVal;
+}
+
+bool Machine::threadAlive(u32 tid) const
+{
+    for (const GuestThread& t : threads_)
+        if (t.id == tid) return t.alive;
+    return false;
+}
+
+u32 Machine::threadExitCode(u32 tid) const
+{
+    for (const GuestThread& t : threads_)
+        if (t.id == tid) return t.alive ? 259u : t.exitCode;
+    return 259u;
 }
 
 bool Machine::runThreadUntilExit(u32 tid, u32 maxInstructions)
@@ -1776,9 +1919,20 @@ bool Machine::handleStub(u64 addr)
             cpu_.r.gpr[RSP] = stackTop_ - ENTRY_STACK_HEADROOM;
             if (is64_) {
                 mem_.write<u64>(cpu_.r.gpr[RSP], processSentinel_);
-                cpu_.r.gpr[RCX] = 0;
+                if (image_.isDll) {
+                    cpu_.r.gpr[RCX] = imageBase_;
+                    cpu_.r.gpr[RDX] = 1; // DLL_PROCESS_ATTACH
+                    cpu_.r.gpr[R8] = 0;
+                } else {
+                    cpu_.r.gpr[RCX] = 0;
+                }
             } else {
                 mem_.write<u32>(cpu_.r.gpr[RSP], (u32)processSentinel_);
+                if (image_.isDll) {
+                    mem_.write<u32>(cpu_.r.gpr[RSP] + 4, (u32)imageBase_);
+                    mem_.write<u32>(cpu_.r.gpr[RSP] + 8, 1);
+                    mem_.write<u32>(cpu_.r.gpr[RSP] + 12, 0);
+                }
             }
             atMainEntry_ = true;
         }
@@ -1827,7 +1981,6 @@ bool Machine::handleStub(u64 addr)
         else result = 0;
         env_.setLastError(127);
     }
-    syncLastError();
 
     std::string argsText;
     if (def) argsText = format_api_args(*this, *def, argv);
@@ -1854,7 +2007,7 @@ bool Machine::handleStub(u64 addr)
     } else {
         // cdecl callers clean their own arguments; stdcall APIs clean here.
         const bool cdeclCall = module == "msvcrt.dll" || module == "ucrtbase.dll" ||
-                               starts_with(name, "wsprintf") ||
+                               starts_with(name, "wsprintf") || starts_with(name, "wvsprintf") ||
                                starts_with(name, "sprintf") ||
                                starts_with(name, "vsnprintf") ||
                                starts_with(name, "_snprintf");
@@ -1868,8 +2021,7 @@ bool Machine::handleStub(u64 addr)
 }
 
 void Machine::handleSyscall(u32 ssn)
-{
-    const SyscallEntry* ent = lookup_syscall(ssn);
+{    const SyscallEntry* ent = lookup_syscall(ssn);
     std::string name = ent ? ent->name : ("syscall_" + std::to_string(ssn));
     u64 rsp = cpu_.r.gpr[RSP];
     u64 argv[16] = {};
@@ -1890,9 +2042,7 @@ void Machine::handleSyscall(u32 ssn)
     } else {
         unimplemented = true;
         result = 0xC0000002u;
-        setLastError(0);
     }
-    syncLastError();
 
     std::string argsText;
     if (def) argsText = format_api_args(*this, *def, argv);
@@ -1903,6 +2053,38 @@ void Machine::handleSyscall(u32 ssn)
 
     cpu_.set_reg(RAX, 8, result);
     cpu_.r.rip = cpu_.r.gpr[RCX];
+}
+
+void Machine::handleInt2e(u32 ssn)
+{
+    // 32-bit int 2e: EAX=SSN, args on the guest stack after the return
+    // address, return continues at the instruction after int 2e. The caller's
+    // own ret cleans the stdcall arguments.
+    const SyscallEntry* ent = lookup_syscall(ssn);
+    std::string name = ent ? ent->name : ("syscall_" + std::to_string(ssn));
+    const u64 rsp = cpu_.r.gpr[RSP];
+    u64 argv[16] = {};
+    for (int i = 0; i < 16; i++) {
+        u32 v = 0;
+        mem_.read<uint32_t>(rsp + 4 + (u64)i * 4, v);
+        argv[i] = v;
+    }
+    const ApiDef* def = ent ? registry_.find("ntdll.dll", name) : nullptr;
+    bool unimplemented = false;
+    u64 result = 0;
+    if (def && def->handler) {
+        result = def->handler(*this, argv);
+    } else {
+        unimplemented = true;
+        result = 0xC0000002u;
+    }
+    std::string argsText;
+    if (def) argsText = format_api_args(*this, *def, argv);
+    else argsText = format_unknown_args(*this, argv, 4);
+    logApi("ntdll.dll", name, argsText,
+           hex((u32)result) + " " + ntstatus_name((u32)result), result, unimplemented,
+           argv, def ? std::min<size_t>(def->params.size(), 16) : 4);
+    cpu_.set_reg(RAX, 4, (u32)result);
 }
 
 } // namespace emu

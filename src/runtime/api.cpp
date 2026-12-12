@@ -61,6 +61,16 @@ const ApiDef* ApiRegistry::find(const std::string& module, const std::string& na
 {
     std::string mod = lower_ascii(module);
     std::string nm = lower_ascii(name);
+    // Zw* exports alias the matching Nt* implementation.
+    auto lookup = [&](const std::string& moduleKey, const std::string& func) -> const ApiDef* {
+        auto m = index_.find(moduleKey);
+        if (m == index_.end()) return nullptr;
+        auto it = m->second.find(func);
+        return it == m->second.end() ? nullptr : &defs_[it->second];
+    };
+    if (nm.rfind("zw", 0) == 0) {
+        if (const ApiDef* d = lookup(mod, "nt" + nm.substr(2))) return d;
+    }
     auto m = index_.find(mod);
     if (m != index_.end()) {
         auto it = m->second.find(nm);
@@ -579,6 +589,9 @@ std::string format_api_args(Machine& m, const ApiDef& def, const u64* args)
         if ((p.kind == ArgKind::Buffer || p.kind == ArgKind::OutputBuffer) && p.aux >= 0) {
             size_t size = (size_t)args[p.aux];
             if ((size_t)p.aux < def.params.size() &&
+                def.params[p.aux].kind == ArgKind::Decimal)
+                size = (size_t)(u32)args[p.aux];
+            if ((size_t)p.aux < def.params.size() &&
                 (def.params[p.aux].kind == ArgKind::Pointer ||
                  def.params[p.aux].kind == ArgKind::OutSize)) {
                 u32 n = 0;
@@ -708,6 +721,9 @@ std::vector<ApiArgInfo> describe_api_args(Machine& m, const ApiDef& def, const u
             u64 size = 0;
             if (p.aux >= 0) {
                 size = args[p.aux];
+                if ((size_t)p.aux < def.params.size() &&
+                    def.params[p.aux].kind == ArgKind::Decimal)
+                    size = (u32)args[p.aux];
                 if ((size_t)p.aux < def.params.size() &&
                     (def.params[p.aux].kind == ArgKind::Pointer ||
                      def.params[p.aux].kind == ArgKind::OutSize)) {

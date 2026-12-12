@@ -58,6 +58,10 @@ struct PeImage {
     std::vector<PeExport> exports;
     std::vector<u64> tlsCallbacks;
     u32 tlsDirectoryRva = 0;
+    u64 tlsRawStart = 0;
+    u64 tlsRawEnd = 0;
+    u64 tlsIndexVa = 0;
+    u32 tlsZeroFill = 0;
 
     const PeSection* sectionForRva(u32 rva) const;
     bool rvaToOffset(u32 rva, u32& offset) const;

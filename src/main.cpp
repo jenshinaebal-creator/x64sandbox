@@ -61,10 +61,25 @@ static int runHeadless(const QString& path, const QString& netResponse = {})
                 machine.error().c_str());
     if (machine.faulted()) {
         auto trace = machine.takeTrace();
-        size_t start = trace.size() > 16 ? trace.size() - 16 : 0;
+        size_t start = trace.size() > 32 ? trace.size() - 32 : 0;
         for (size_t i = start; i < trace.size(); i++)
             std::fprintf(stderr, "  0x%llx  %s\n",
                          (unsigned long long)trace[i].rip, trace[i].text.c_str());
+        const emu::Registers& r = machine.cpu().r;
+        static const char* gprNames[16] = {
+            "rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi",
+            "r8","r9","r10","r11","r12","r13","r14","r15"};
+        std::fprintf(stderr, "regs rip=0x%llx rflags=0x%llx\n",
+                     (unsigned long long)r.rip, (unsigned long long)r.rflags);
+        for (int i = 0; i < 16; i += 4)
+            std::fprintf(stderr, "  %s=0x%llx %s=0x%llx %s=0x%llx %s=0x%llx\n",
+                         gprNames[i], (unsigned long long)r.gpr[i],
+                         gprNames[i + 1], (unsigned long long)r.gpr[i + 1],
+                         gprNames[i + 2], (unsigned long long)r.gpr[i + 2],
+                         gprNames[i + 3], (unsigned long long)r.gpr[i + 3]);
+        std::fprintf(stderr, "faultRip=0x%llx faultBytes=%s\n",
+                     (unsigned long long)machine.cpu().faultRip(),
+                     machine.cpu().disasmAt(machine.cpu().faultRip()).c_str());
     }
     auto calls = machine.takeApiCalls();
     for (auto& c : calls)
@@ -179,6 +194,8 @@ int main(int argc, char** argv)
     QString screenshot;
     QString netResponse;
     QString breakAddress;
+    QString dumpAllPath;
+    bool dumpAllMemory = false;
     int tabIndex = -1;
     int apiMenuRow = -1;
     bool autoRun = false;

@@ -32,6 +32,7 @@ struct Registers {
     X87Slot x87[8] = {};
     int x87Top = 0;
     u16 fpuControl = 0x037F;
+    u16 fpuStatus = 0;
 };
 
 enum GprIndex : int {
@@ -93,7 +94,8 @@ public:
     bool trace = false;
     std::function<void(const TraceEntry&)> onTrace;
     std::function<bool(u64 rip)> onApiStub;              // true when consumed
-    std::function<void(u32 ssn)> onSyscall;              // syscall number in eax
+    std::function<void(u32 ssn)> onSyscall;
+    std::function<void(u32 ssn)> onInt2e;              // 32-bit int 2e (stack args)              // syscall number in eax
     std::function<u64()> onRdtsc;                        // virtual time stamp
     std::function<void(u32 leaf, u32 sub, u32& a, u32& b, u32& c, u32& d)> onCpuid;
     std::function<bool(u64 target)> onCall;              // observe far calls

@@ -37,4 +37,7 @@ $CC anti_vm.c -o anti_vm.exe -O1 -mno-avx -static -liphlpapi
 echo "[+] xlat.exe"
 $CC xlat.c -o xlat.exe -O0 -static
 
+echo "[+] avx.exe"
+$CC avx.c -o avx.exe -O2 -mavx2 -mbmi2 -msse4.2 -static
+
 echo "[+] done"

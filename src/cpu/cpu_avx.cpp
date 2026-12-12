@@ -106,7 +106,7 @@ inline void set_f64(V4& v, int i, double d)
 
 void set_sse_flags(CPU& cpu, double x, double y)
 {
-    cpu.r.rflags &= ~(u64)(FLAG_CF | FLAG_ZF | FLAG_PF | FLAG_OF | FLAG_SF);
+    cpu.r.rflags &= ~(u64)(FLAG_CF | FLAG_ZF | FLAG_PF | FLAG_OF | FLAG_SF | FLAG_AF);
     if (std::isnan(x) || std::isnan(y)) {
         cpu.r.rflags |= FLAG_CF | FLAG_ZF | FLAG_PF;
     } else if (x < y) {
@@ -370,6 +370,219 @@ bool exec_vex(DecodeCtx& c, u8 opcodeByte)
             vec_set(cpu, m.regField, r, !L || scalar);
             return true;
         }
+        case 0x60: case 0x61: case 0x62: case 0x63:
+        case 0x67: case 0x68: case 0x69: case 0x6A: case 0x6B:
+        case 0x6C: case 0x6D: { // vpunpck* / vpack*
+            RM m;
+            if (!need_modrm(m)) return false;
+            const int bytes = L ? 32 : 16;
+            V4 b;
+            if (!read_rm_vec(c, m, bytes, b)) { c.faulted = true; c.fault = "vpack read fault"; return false; }
+            const V4 a = vec_get(cpu, vvvv);
+            V4 r{};
+            const int lanes = L ? 2 : 1;
+            auto get128 = [](const V4& v, int lane) -> u128 {
+                return ((u128)v.q[lane * 2 + 1] << 64) | v.q[lane * 2];
+            };
+            for (int lane = 0; lane < lanes; lane++) {
+                const u128 av = get128(a, lane);
+                const u128 bv = get128(b, lane);
+                u128 rv = 0;
+                switch (op) {
+                case 0x60: // vpunpcklbw
+                case 0x68: // vpunpckhbw
+                    for (int i = 0; i < 8; i++) {
+                        const int src = (op == 0x68) ? i + 8 : i;
+                        rv |= (u128)(u8)(av >> (src * 8)) << (i * 16);
+                        rv |= (u128)(u8)(bv >> (src * 8)) << (i * 16 + 8);
+                    }
+                    break;
+                case 0x61: // vpunpcklwd
+                case 0x69: // vpunpckhwd
+                    for (int i = 0; i < 4; i++) {
+                        const int src = (op == 0x69) ? i + 4 : i;
+                        rv |= (u128)(u16)(av >> (src * 16)) << (i * 32);
+                        rv |= (u128)(u16)(bv >> (src * 16)) << (i * 32 + 16);
+                    }
+                    break;
+                case 0x62: // vpunpckldq
+                case 0x6A: // vpunpckhdq
+                    for (int i = 0; i < 2; i++) {
+                        const int src = (op == 0x6A) ? i + 2 : i;
+                        rv |= (u128)(u32)(av >> (src * 32)) << (i * 64);
+                        rv |= (u128)(u32)(bv >> (src * 32)) << (i * 64 + 32);
+                    }
+                    break;
+                case 0x6C: // vpunpcklqdq
+                    rv = (av & 0xFFFFFFFFFFFFFFFFull) | ((bv & 0xFFFFFFFFFFFFFFFFull) << 64);
+                    break;
+                case 0x6D: // vpunpckhqdq
+                    rv = (av >> 64) | ((bv >> 64) << 64);
+                    break;
+                case 0x63: // vpacksswb
+                    for (int i = 0; i < 8; i++) {
+                        const int x = (s16)(av >> (i * 16));
+                        const int y = (s16)(bv >> (i * 16));
+                        rv |= (u128)(u8)std::clamp(x, -128, 127) << (i * 8);
+                        rv |= (u128)(u8)std::clamp(y, -128, 127) << ((i + 8) * 8);
+                    }
+                    break;
+                case 0x67: // vpackuswb
+                    for (int i = 0; i < 8; i++) {
+                        const int x = (s16)(av >> (i * 16));
+                        const int y = (s16)(bv >> (i * 16));
+                        rv |= (u128)(u8)std::clamp(x, 0, 255) << (i * 8);
+                        rv |= (u128)(u8)std::clamp(y, 0, 255) << ((i + 8) * 8);
+                    }
+                    break;
+                case 0x6B: // vpackssdw
+                    for (int i = 0; i < 4; i++) {
+                        const int x = (s32)(av >> (i * 32));
+                        const int y = (s32)(bv >> (i * 32));
+                        rv |= (u128)(u16)std::clamp(x, -32768, 32767) << (i * 16);
+                        rv |= (u128)(u16)std::clamp(y, -32768, 32767) << ((i + 4) * 16);
+                    }
+                    break;
+                default:
+                    break;
+                }
+                r.q[lane * 2] = (u64)rv;
+                r.q[lane * 2 + 1] = (u64)(rv >> 64);
+            }
+            vec_set(cpu, m.regField, r, !L);
+            static const char* names[16] = {
+                "vpunpcklbw","vpunpcklwd","vpunpckldq","vpacksswb",
+                "", "", "", "vpackuswb",
+                "vpunpckhbw","vpunpckhwd","vpunpckhdq","vpackssdw",
+                "vpunpcklqdq","vpunpckhqdq","",""};
+            T(names[(op & 0x0F)]);
+            return true;
+        }
+        case 0x64: case 0x65: case 0x66:
+        case 0xE0: case 0xE3: case 0xE4: case 0xE5:
+        case 0xF4: case 0xF5: case 0xF6:
+        case 0xDA: case 0xDE: case 0xEA: case 0xEE: {
+            RM m;
+            if (!need_modrm(m)) return false;
+            const int bytes = L ? 32 : 16;
+            V4 b;
+            if (!read_rm_vec(c, m, bytes, b)) { c.faulted = true; c.fault = "vint read fault"; return false; }
+            V4 a = vec_get(cpu, vvvv), r{};
+            const int lanes = L ? 2 : 1;
+            for (int lane = 0; lane < lanes; lane++) {
+                const u128 av = ((u128)a.q[lane * 2 + 1] << 64) | a.q[lane * 2];
+                const u128 bv = ((u128)b.q[lane * 2 + 1] << 64) | b.q[lane * 2];
+                u128 out = 0;
+                switch (op) {
+                case 0x64: case 0x65: case 0x66: { // vpcmpgtb/w/d
+                    const int bits = op == 0x64 ? 8 : op == 0x65 ? 16 : 32;
+                    for (int i = 0; i < 128 / bits; i++) {
+                        bool gt = false;
+                        if (bits == 8) gt = (s8)(av >> (8*i)) > (s8)(bv >> (8*i));
+                        else if (bits == 16) gt = (s16)(av >> (16*i)) > (s16)(bv >> (16*i));
+                        else gt = (s32)(av >> (32*i)) > (s32)(bv >> (32*i));
+                        if (gt) {
+                            if (bits == 8) out |= (u128)0xFF << (8*i);
+                            else if (bits == 16) out |= (u128)0xFFFF << (16*i);
+                            else out |= (u128)0xFFFFFFFFull << (32*i);
+                        }
+                    }
+                    break;
+                }
+                case 0xE0: // vpavgb
+                    for (int i = 0; i < 16; i++)
+                        out |= (u128)(u8)((((u32)(u8)(av >> (8*i)) + (u8)(bv >> (8*i))) + 1) >> 1) << (8*i);
+                    break;
+                case 0xE3: // vpavgw
+                    for (int i = 0; i < 8; i++)
+                        out |= (u128)(u16)((((u32)(u16)(av >> (16*i)) + (u16)(bv >> (16*i))) + 1) >> 1) << (16*i);
+                    break;
+                case 0xE4: // vpmulhuw
+                case 0xE5: // vpmulhw
+                    for (int i = 0; i < 8; i++) {
+                        const u16 x = (u16)(av >> (16*i)), y = (u16)(bv >> (16*i));
+                        const u16 z = op == 0xE4
+                            ? (u16)(((u32)x * y) >> 16)
+                            : (u16)(((s32)(s16)x * (s32)(s16)y) >> 16);
+                        out |= (u128)z << (16*i);
+                    }
+                    break;
+                case 0xF4: // vpmuludq
+                    for (int i = 0; i < 2; i++)
+                        out |= (u128)((u64)(u32)(av >> (64*i)) * (u32)(bv >> (64*i))) << (64*i);
+                    break;
+                case 0xF5: // vpmaddwd
+                    for (int i = 0; i < 4; i++) {
+                        const s32 p0 = (s16)(av >> (32*i)) * (s16)(bv >> (32*i));
+                        const s32 p1 = (s16)(av >> (32*i + 16)) * (s16)(bv >> (32*i + 16));
+                        out |= (u128)(u32)(p0 + p1) << (32*i);
+                    }
+                    break;
+                case 0xF6: { // vpsadbw
+                    for (int half = 0; half < 2; half++) {
+                        u32 sum = 0;
+                        for (int i = 0; i < 8; i++) {
+                            const int sh = half * 64 + i * 8;
+                            sum += (u32)std::abs((int)(u8)(av >> sh) - (int)(u8)(bv >> sh));
+                        }
+                        out |= (u128)(u16)sum << (64 * half);
+                    }
+                    break;
+                }
+                case 0xDA: case 0xDE: case 0xEA: case 0xEE: {
+                    const bool word = op == 0xEA || op == 0xEE;
+                    const bool mx = op == 0xDE || op == 0xEE;
+                    const int width = word ? 2 : 1;
+                    for (int i = 0; i < 16 / width; i++) {
+                        u64 x, y, z;
+                        if (word) { x = (u16)(av >> (16*i)); y = (u16)(bv >> (16*i)); z = mx ? std::max(x, y) : std::min(x, y); out |= (u128)z << (16*i); }
+                        else { x = (u8)(av >> (8*i)); y = (u8)(bv >> (8*i)); z = mx ? std::max(x, y) : std::min(x, y); out |= (u128)z << (8*i); }
+                    }
+                    break;
+                }
+                default: break;
+                }
+                r.q[lane * 2] = (u64)out;
+                r.q[lane * 2 + 1] = (u64)(out >> 64);
+            }
+            vec_set(cpu, m.regField, r, !L);
+            T("vint");
+            return true;
+        }
+        case 0xD1: case 0xD2: case 0xD3: case 0xE1: case 0xE2: {
+            RM m;
+            if (!need_modrm(m)) return false;
+            const int bytes = L ? 32 : 16;
+            V4 b;
+            if (!read_rm_vec(c, m, bytes, b)) { c.faulted = true; c.fault = "vshift read fault"; return false; }
+            V4 a = vec_get(cpu, vvvv), r{};
+            const int lanes = L ? 2 : 1;
+            for (int lane = 0; lane < lanes; lane++) {
+                const u128 av = ((u128)a.q[lane * 2 + 1] << 64) | a.q[lane * 2];
+                const u128 bv = ((u128)b.q[lane * 2 + 1] << 64) | b.q[lane * 2];
+                u128 out = 0;
+                const int width = op == 0xD1 ? 2 : op == 0xD2 ? 4 : 8;
+                const int bits = width * 8;
+                const u64 count = (u64)bv & (u64)(bits - 1);
+                for (int i = 0; i < 16 / width; i++) {
+                    const u64 mask = width == 8 ? ~0ull : ((1ull << bits) - 1);
+                    const u64 x = (u64)(av >> (bits * i)) & mask;
+                    u64 y;
+                    if (count >= (u64)bits) y = (op == 0xE2 && ((x >> (bits-1)) & 1)) ? mask : 0;
+                    else if (op == 0xE1 || op == 0xE2) {
+                        s64 sx = (s64)x;
+                        if (sx & (1ll << (bits-1))) sx -= (1ll << bits);
+                        y = (u64)(sx >> count) & mask;
+                    } else y = (x >> count) & mask;
+                    out |= (u128)y << (bits * i);
+                }
+                r.q[lane * 2] = (u64)out;
+                r.q[lane * 2 + 1] = (u64)(out >> 64);
+            }
+            vec_set(cpu, m.regField, r, !L);
+            T("vshift");
+            return true;
+        }
         case 0x6E: { // vmovd/vmovq from gpr/mem
             if (!c.op16) {
                 c.faulted = true;
@@ -403,30 +616,23 @@ bool exec_vex(DecodeCtx& c, u8 opcodeByte)
             }
             return true;
         }
-        case 0x73: { // packed shifts by immediate
+        case 0x71: case 0x72: case 0x73: { // packed shifts by immediate
             RM m;
             if (!need_modrm(m)) return false;
-            if (!m.isReg) {
-                c.faulted = true;
-                c.fault = "VEX packed shift requires register destination";
-                return false;
-            }
             u8 imm = 0;
             if (!c.imm8(imm)) { c.faulted = true; c.fault = "truncated shift immediate"; return false; }
             const int ext = m.regField & 7;
-            V4 r = vec_get(cpu, m.regIndex);
+            const int bytes = L ? 32 : 16;
+            V4 src;
+            if (!read_rm_vec(c, m, bytes, src)) { c.faulted = true; c.fault = "vpshift read fault"; return false; }
+            V4 r{};
             const int lanes128 = L ? 2 : 1;
             const int count = imm & 0xFF;
-            if (ext == 2 || ext == 6) { // vpsrlq / vpsllq
-                for (int lane = 0; lane < lanes128 * 2; lane++) {
-                    if (count >= 64) r.q[lane] = 0;
-                    else if (ext == 2) r.q[lane] >>= count;
-                    else r.q[lane] <<= count;
-                }
-                T(ext == 2 ? "vpsrlq" : "vpsllq");
-            } else if (ext == 3 || ext == 7) { // vpsrldq / vpslldq
+            const int bits = op == 0x71 ? 16 : op == 0x72 ? 32 : 64;
+            const int mode = ext == 2 ? 0 : ext == 4 ? 1 : ext == 6 ? 2 : -1;
+            if (op == 0x73 && (ext == 3 || ext == 7)) { // vpsrldq / vpslldq
                 for (int lane = 0; lane < lanes128; lane++) {
-                    u128 v = ((u128)r.q[lane * 2 + 1] << 64) | r.q[lane * 2];
+                    u128 v = ((u128)src.q[lane * 2 + 1] << 64) | src.q[lane * 2];
                     if (count >= 16) v = 0;
                     else if (ext == 3) v >>= (count * 8);
                     else v <<= (count * 8);
@@ -434,12 +640,82 @@ bool exec_vex(DecodeCtx& c, u8 opcodeByte)
                     r.q[lane * 2 + 1] = (u64)(v >> 64);
                 }
                 T(ext == 3 ? "vpsrldq" : "vpslldq");
+            } else if (mode >= 0) {
+                const u64 mask = bits == 64 ? ~0ull : ((1ull << bits) - 1);
+                for (int lane = 0; lane < lanes128; lane++) {
+                    const u128 v = ((u128)src.q[lane * 2 + 1] << 64) | src.q[lane * 2];
+                    u128 out = 0;
+                    for (int i = 0; i < 128 / bits; i++) {
+                        const u64 x = (u64)(v >> (bits * i)) & mask;
+                        u64 y;
+                        if (count >= bits) {
+                            if (mode == 1 && ((x >> (bits - 1)) & 1)) y = mask;
+                            else y = 0;
+                        } else if (mode == 2) {
+                            y = (x << count) & mask;
+                        } else if (mode == 1) {
+                            s64 sx = (s64)(x & mask);
+                            if (sx & (1ll << (bits - 1))) sx -= (1ll << bits);
+                            y = (u64)(sx >> count) & mask;
+                        } else {
+                            y = (x >> count) & mask;
+                        }
+                        out |= (u128)y << (bits * i);
+                    }
+                    r.q[lane * 2] = (u64)out;
+                    r.q[lane * 2 + 1] = (u64)(out >> 64);
+                }
+                T(std::string("vp") + (mode == 2 ? "sll" : mode == 1 ? "sra" : "srl") +
+                  (bits == 16 ? "w" : bits == 32 ? "d" : "q"));
             } else {
                 c.faulted = true;
-                c.fault = "unsupported VEX 73 group " + hex(ext, 1);
+                c.fault = "unsupported VEX shift group " + hex(ext, 1);
                 return false;
             }
-            vec_set(cpu, m.regIndex, r, !L);
+            vec_set(cpu, vvvv, r, !L);
+            return true;
+        }
+        case 0x70: { // vpshufd / vpshufhw / vpshuflw
+            RM m;
+            if (!need_modrm(m)) return false;
+            u8 imm = 0;
+            if (!c.imm8(imm)) { c.faulted = true; c.fault = "truncated shuffle immediate"; return false; }
+            const int bytes = L ? 32 : 16;
+            V4 b;
+            if (!read_rm_vec(c, m, bytes, b)) { c.faulted = true; c.fault = "vpshuf read fault"; return false; }
+            V4 r{};
+            const int lanes = L ? 2 : 1;
+            for (int lane = 0; lane < lanes; lane++) {
+                const u128 src = ((u128)b.q[lane * 2 + 1] << 64) | b.q[lane * 2];
+                u128 out = src;
+                if (c.op16) { // vpshufd
+                    out = 0;
+                    for (int i = 0; i < 4; i++) {
+                        const int sel = (imm >> (i * 2)) & 3;
+                        out |= (u128)(u32)(src >> (sel * 32)) << (i * 32);
+                    }
+                } else if (c.repF3) { // vpshufhw
+                    for (int i = 0; i < 4; i++) {
+                        const int sel = 4 + ((imm >> (i * 2)) & 3);
+                        out &= ~((u128)0xFFFF << ((i + 4) * 16));
+                        out |= (u128)(u16)(src >> (sel * 16)) << ((i + 4) * 16);
+                    }
+                } else if (c.repF2) { // vpshuflw
+                    for (int i = 0; i < 4; i++) {
+                        const int sel = (imm >> (i * 2)) & 3;
+                        out &= ~((u128)0xFFFF << (i * 16));
+                        out |= (u128)(u16)(src >> (sel * 16)) << (i * 16);
+                    }
+                } else {
+                    c.faulted = true;
+                    c.fault = "unsupported VEX 70 prefix";
+                    return false;
+                }
+                r.q[lane * 2] = (u64)out;
+                r.q[lane * 2 + 1] = (u64)(out >> 64);
+            }
+            vec_set(cpu, m.regField, r, !L);
+            T(c.op16 ? "vpshufd" : c.repF3 ? "vpshufhw" : "vpshuflw");
             return true;
         }
         case 0x74: case 0x75: case 0x76: { // vpcmpeq
@@ -609,10 +885,126 @@ bool exec_vex(DecodeCtx& c, u8 opcodeByte)
             break;
         }
     } else if (map == 2) {
-        if (op == 0x18 || op == 0x19 || op == 0x59) { // vbroadcastss/sd, vpbroadcastq
+        if (op == 0xF2 || op == 0xF3 || op == 0xF5 || op == 0xF6 || op == 0xF7) {
             RM m;
             if (!need_modrm(m)) return false;
-            const bool dword = (op == 0x18);
+            const int size = W ? 8 : 4;
+            const int bits = size * 8;
+            const u64 mask = width_mask(size);
+            u64 s = 0;
+            if (!rm_read(c, m, size, s)) { c.faulted = true; c.fault = "BMI read fault"; return false; }
+            const u64 src1 = cpu.get_reg(vvvv, size) & mask;
+            const int ext = m.regField & 7;
+            auto setDest = [&](u64 v) { cpu.set_reg(m.regField, size, v & mask); };
+            auto flagResult = [&](u64 v) {
+                cpu.setf(FLAG_ZF, (v & mask) == 0);
+                cpu.setf(FLAG_SF, ((v >> (bits - 1)) & 1) != 0);
+                cpu.setf(FLAG_OF, false);
+                cpu.setf(FLAG_AF, false);
+                cpu.setf(FLAG_PF, false);
+            };
+            if (op == 0xF2) { // andn
+                setDest(~src1 & s);
+                flagResult(~src1 & s);
+                cpu.setf(FLAG_CF, false);
+                T("andn");
+                return true;
+            }
+            if (op == 0xF3) { // blsr / blsmsk / blsi
+                u64 res = 0;
+                if (ext == 1) res = s & (s - 1);        // blsr
+                else if (ext == 2) res = s ^ (s - 1);   // blsmsk
+                else if (ext == 3) res = s & (u64)(-(s64)s); // blsi
+                else {
+                    c.faulted = true; c.fault = "bad VEX F3 group"; return false;
+                }
+                cpu.set_reg(vvvv, size, res & mask);
+                cpu.setf(FLAG_CF, s != 0);
+                flagResult(res);
+                T(ext == 1 ? "blsr" : ext == 2 ? "blsmsk" : "blsi");
+                return true;
+            }
+            if (op == 0xF5) {
+                if (!c.repF2 && !c.repF3 && !c.op16) { // bzhi
+                    const u64 index = src1 & 0xFF;
+                    u64 res = s;
+                    bool cf = false;
+                    if (index >= (u64)bits) cf = false;
+                    else if (index) { res = s & ((1ull << index) - 1); cf = ((s >> index) & 1) != 0; }
+                    else res = 0;
+                    setDest(res);
+                    cpu.setf(FLAG_CF, cf);
+                    flagResult(res);
+                    T("bzhi");
+                } else if (c.repF2) { // pdep (F2 prefix)
+                    u64 out = 0;
+                    for (int i = 0, k = 0; i < bits; i++) {
+                        if ((s >> i) & 1) {
+                            if ((src1 >> k) & 1) out |= 1ull << i;
+                            k++;
+                        }
+                    }
+                    setDest(out);
+                    T("pdep");
+                } else if (c.repF3) { // pext (F3 prefix)
+                    u64 out = 0;
+                    for (int i = 0, k = 0; i < bits; i++) {
+                        if ((s >> i) & 1) {
+                            if ((src1 >> i) & 1) out |= 1ull << k;
+                            k++;
+                        }
+                    }
+                    setDest(out);
+                    T("pext");
+                } else {
+                    c.faulted = true;
+                    c.fault = "unsupported VEX F5 prefix";
+                    return false;
+                }
+                return true;
+            }
+            if (op == 0xF6) { // mulx (F2)
+                const u64 a = cpu.get_reg(RDX, size) & mask;
+                const u64 p = a * s;
+                cpu.set_reg(m.regField, size, p & mask);
+                cpu.set_reg(vvvv, size, (p >> bits) & mask);
+                T("mulx");
+                return true;
+            }
+            if (op == 0xF7) {
+                if (c.op16) { // shlx
+                    const u64 count = src1 & (u64)(bits - 1);
+                    setDest(s << count);
+                    T("shlx");
+                } else if (c.repF3) { // sarx (F3 prefix)
+                    const u64 count = src1 & (u64)(bits - 1);
+                    s64 sv = (s64)sext(s, size) >> count;
+                    setDest((u64)sv);
+                    T("sarx");
+                } else if (c.repF2) { // shrx (F2 prefix)
+                    const u64 count = src1 & (u64)(bits - 1);
+                    setDest(s >> count);
+                    T("shrx");
+                } else { // bextr
+                    const u64 control = src1;
+                    const u64 start = control & 0xFF;
+                    const u64 len = (control >> 8) & 0xFF;
+                    u64 res = 0;
+                    if (start < (u64)bits) {
+                        res = s >> start;
+                        if (len < (u64)bits) res &= (len ? ((1ull << len) - 1) : 0);
+                    }
+                    setDest(res);
+                    flagResult(res);
+                    T("bextr");
+                }
+                return true;
+            }
+        }
+        if (op == 0x18 || op == 0x19 || op == 0x58 || op == 0x59) { // vbroadcastss/sd/d, vpbroadcastq
+            RM m;
+            if (!need_modrm(m)) return false;
+            const bool dword = (op == 0x18 || op == 0x58);
             V4 b;
             if (!read_rm_vec(c, m, dword ? 4 : 8, b)) {
                 c.faulted = true;
@@ -626,7 +1018,7 @@ bool exec_vex(DecodeCtx& c, u8 opcodeByte)
                 else r.q[i] = b.q[0];
             }
             vec_set(cpu, m.regField, r, !L);
-            T(op == 0x18 ? "vbroadcastss" : op == 0x19 ? "vbroadcastsd" : "vpbroadcastq");
+            T(op == 0x18 ? "vbroadcastss" : op == 0x19 ? "vbroadcastsd" : op == 0x58 ? "vpbroadcastd" : "vpbroadcastq");
             return true;
         }
         const bool scalarFma = op == 0x99 || op == 0xA9 || op == 0xB9 ||
@@ -686,6 +1078,47 @@ bool exec_vex(DecodeCtx& c, u8 opcodeByte)
             return true;
         }
     } else if (map == 3) {
+        if (op == 0x0F) { // vpalignr
+            RM m;
+            if (!need_modrm(m)) return false;
+            u8 imm = 0;
+            if (!c.imm8(imm)) { c.faulted = true; c.fault = "truncated vpalignr immediate"; return false; }
+            const int bytes = L ? 32 : 16;
+            V4 src2;
+            if (!read_rm_vec(c, m, bytes, src2)) { c.faulted = true; c.fault = "vpalignr read fault"; return false; }
+            const V4 src1 = vec_get(cpu, vvvv);
+            V4 r{};
+            const int lanes = L ? 2 : 1;
+            const int shift = imm & 0xFF;
+            for (int lane = 0; lane < lanes; lane++) {
+                const u128 a = ((u128)src1.q[lane * 2 + 1] << 64) | src1.q[lane * 2];
+                const u128 b = ((u128)src2.q[lane * 2 + 1] << 64) | src2.q[lane * 2];
+                u128 out = 0;
+                if (shift == 0) out = b;
+                else if (shift < 16) out = (b >> (shift * 8)) | (a << (128 - shift * 8));
+                r.q[lane * 2] = (u64)out;
+                r.q[lane * 2 + 1] = (u64)(out >> 64);
+            }
+            vec_set(cpu, m.regField, r, !L);
+            T("vpalignr");
+            return true;
+        }
+        if (op == 0xF0 && c.repF2) { // rorx
+            RM m;
+            if (!need_modrm(m)) return false;
+            u8 imm = 0;
+            if (!c.imm8(imm)) { c.faulted = true; c.fault = "truncated rorx immediate"; return false; }
+            const int size = W ? 8 : 4;
+            const int bits = size * 8;
+            u64 src = 0;
+            if (!rm_read(c, m, size, src)) { c.faulted = true; c.fault = "rorx read fault"; return false; }
+            const int count = imm & (bits - 1);
+            const u64 v = src & width_mask(size);
+            u64 r = count ? ((v >> count) | (v << (bits - count))) : v;
+            cpu.set_reg(m.regField, size, r & width_mask(size));
+            T("rorx");
+            return true;
+        }
         if (op == 0x18 || op == 0x38) { // vinsertf128 / vinserti128
             RM m;
             if (!need_modrm(m)) return false;

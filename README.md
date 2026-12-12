@@ -71,11 +71,14 @@ Command line:
 - x86-64 legacy, REX, `0F`, `0F 38` and `0F 3A` instruction maps.
 - Integer ALU, shifts, bit operations, string operations, x87 basics,
   SSE/SSE2/SSSE3/SSE4 subset (moves, scalar/packed float math, integer SIMD,
-  `pshufb`, `palignr`, AES is not implemented).
-- Control flow, `syscall`, `cpuid`, `rdtsc`, `rdtscp`, fences, system
-  registers, `sidt/sgdt`, `int 0x2e`.
-- `AVX/VEX` is **not** implemented; the emulator stops cleanly on the first VEX
-  instruction instead of mis-executing.
+  `pshufb`, `palignr`, `pcmpistri`/`pcmpestri`, `crc32`, BMI1/BMI2, AES is not
+  implemented).
+- Control flow (short/near `jcc`, `loop`/`jrcxz`, near and far `call`/`jmp`/
+  `ret`), `syscall`, `cpuid`, `rdtsc`, `rdtscp`, fences, system registers,
+  `sidt/sgdt`, `int 0x2e` (32-bit stack ABI).
+- `AVX/VEX` integer and floating-point subset, FMA, broadcasts, lane insert/
+  extract, packed shifts and vector moves. AVX-512, gather/scatter and AES-NI
+  are not implemented.
 
 ### PE
 
@@ -338,6 +341,9 @@ samples32/        x86 test programs built with mingw-w64
   adapter list, and a summary message box.
 - `xlat.exe` — SALC (`0xD6`) and XLAT (`0xD7`), exit code `0x0F` when all four
   checks pass.
+- `avx.exe` — AVX2/SSE4.2/BMI2 integer paths (shifts, unpack, compare, `palignr`,
+  `pmovzx`, `pmuludq`, `pmaddwd`, `psadbw`, `pavgw`, `pmulhuw/hw`, CRC32,
+  `pdep`/`pext`, `bzhi`, `rorx`); exit 0 when every check matches.
 
 ## Analysis UI, threading and breakpoints
 
@@ -370,6 +376,8 @@ UI features:
   Calls views; each view also keeps its own local filter.
 - **Execution speed** — toolbar selector from 5% to 800% of the default
   instruction budget per tick.
+- **Instruction budget** — the `max instr` field stops a run after that many
+  guest instructions (total for the loaded sample); `0` means unlimited.
 - **Reports** — `Ctrl+E` exports a Markdown report; the File menu also writes a
   JSON snapshot containing hashes, IOCs, API frequency, interesting strings
   and the memory map.

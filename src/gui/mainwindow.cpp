@@ -43,6 +43,7 @@
 #include <QMessageBox>
 #include <QMetaObject>
 #include <QMimeData>
+#include <QRegularExpressionValidator>
 #include <QSettings>
 #include <QStatusBar>
 #include <QTabWidget>
@@ -175,6 +176,22 @@ void MainWindow::buildUi()
     speedCombo_->setToolTip("Instructions per GUI tick. Lower it to watch unpacking stages.");
     tb->addWidget(speedCombo_);
 
+    auto* limitLabel = new QLabel("max instr", tb);
+    limitLabel->setObjectName("hintLabel");
+    tb->addWidget(limitLabel);
+    instrLimitEdit_ = new QLineEdit(tb);
+    instrLimitEdit_->setPlaceholderText("0 = unlimited");
+    instrLimitEdit_->setToolTip("Stop after this many guest instructions (0 = unlimited).");
+    instrLimitEdit_->setClearButtonEnabled(true);
+    instrLimitEdit_->setMaximumWidth(110);
+    instrLimitEdit_->setValidator(new QRegularExpressionValidator(
+        QRegularExpression("[0-9]{0,15}"), instrLimitEdit_));
+    {
+        QSettings settings;
+        instrLimitEdit_->setText(settings.value("instructionLimit", "0").toString());
+    }
+    tb->addWidget(instrLimitEdit_);
+
     tb->addSeparator();
     quickFilter_ = new QLineEdit(tb);
     quickFilter_->setPlaceholderText("Quick filter: disassembly / strings / API calls...");
@@ -201,6 +218,15 @@ void MainWindow::buildUi()
         if (!worker_) return;
         QMetaObject::invokeMethod(worker_, "setSpeedPercent", Qt::QueuedConnection,
                                   Q_ARG(int, speedCombo_->currentData().toInt()));
+    });
+    connect(instrLimitEdit_, &QLineEdit::textChanged, this, [this](const QString&) {
+        if (!worker_ || !instrLimitEdit_) return;
+        bool ok = false;
+        const quint64 limit = instrLimitEdit_->text().toULongLong(&ok);
+        QMetaObject::invokeMethod(worker_, "setInstructionLimit", Qt::QueuedConnection,
+                                  Q_ARG(quint64, ok ? limit : 0));
+        QSettings settings;
+        settings.setValue("instructionLimit", instrLimitEdit_->text());
     });
 
     tabs_ = new QTabWidget(this);
@@ -465,6 +491,13 @@ void MainWindow::connectWorker()
             apicalls_, &ApiCallsTab::setDumpResult);
 
     thread_->start();
+
+    if (instrLimitEdit_) {
+        bool ok = false;
+        const quint64 limit = instrLimitEdit_->text().toULongLong(&ok);
+        QMetaObject::invokeMethod(worker_, "setInstructionLimit", Qt::QueuedConnection,
+                                  Q_ARG(quint64, ok ? limit : 0));
+    }
 }
 
 void MainWindow::connectUpdateWorker()

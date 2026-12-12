@@ -443,8 +443,9 @@ bool PeLoader::mapImage(Memory& mem, PeImage& img, const ImportResolver& resolve
         // Keep the whole image writable while relocations and IAT entries are
         // applied; final protections are restored below.
         u8 perm = PERM_RW;
-        mem.map(base + s.rva, std::max(s.virtualSize, 1u), perm);
-        u32 copy = std::min(s.rawSize, s.virtualSize ? s.virtualSize : s.rawSize);
+        const u32 mapped = std::max<u32>(std::max(s.virtualSize, s.rawSize), 1u);
+        mem.map(base + s.rva, mapped, perm);
+        u32 copy = s.rawSize;
         copy = std::min(copy, (u32)(img.data.size() > s.rawPtr ? img.data.size() - s.rawPtr : 0));
         if (copy && s.rawPtr + copy <= img.data.size())
             mem.write(base + s.rva, img.data.data() + s.rawPtr, copy);
@@ -520,6 +521,23 @@ bool PeLoader::mapImage(Memory& mem, PeImage& img, const ImportResolver& resolve
         }
     }
 
+    // TLS directory: raw template, index cell and zero-fill length.
+    if (img.tlsDirectoryRva && img.tlsDirectoryRva + (img.is64 ? 40 : 24) <= img.sizeOfImage) {
+        const u64 td = base + img.tlsDirectoryRva;
+        if (img.is64) {
+            mem.read(td + 0x00, img.tlsRawStart);
+            mem.read(td + 0x08, img.tlsRawEnd);
+            mem.read(td + 0x10, img.tlsIndexVa);
+            mem.read(td + 0x20, img.tlsZeroFill);
+        } else {
+            u32 a = 0, b = 0, c = 0, z = 0;
+            mem.read(td + 0x00, a); mem.read(td + 0x04, b);
+            mem.read(td + 0x08, c); mem.read(td + 0x10, z);
+            img.tlsRawStart = a; img.tlsRawEnd = b; img.tlsIndexVa = c;
+            img.tlsZeroFill = z;
+        }
+    }
+
     // TLS callbacks
     img.tlsCallbacks.clear();
     if (img.tlsDirectoryRva && img.tlsDirectoryRva + (img.is64 ? 24 : 12) <= img.sizeOfImage) {
@@ -553,7 +571,7 @@ bool PeLoader::mapImage(Memory& mem, PeImage& img, const ImportResolver& resolve
         if (s.characteristics & 0x80000000) perm |= PERM_WRITE;
         if (s.characteristics & 0x20000000) perm |= PERM_EXEC;
         if (!perm) perm = PERM_READ;
-        mem.protect(base + s.rva, std::max(s.virtualSize, 1u), perm);
+        mem.protect(base + s.rva, std::max<u32>(std::max(s.virtualSize, s.rawSize), 1u), perm);
     }
     if (img.sizeOfHeaders)
         mem.protect(base, img.sizeOfHeaders, PERM_READ);

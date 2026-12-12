@@ -119,6 +119,14 @@ void EmulatorWorker::setSpeedPercent(int percent)
     log("info", QString("emulation speed: %1%").arg(speedPercent_));
 }
 
+void EmulatorWorker::setInstructionLimit(quint64 limit)
+{
+    if (instructionLimit_ == limit) return;
+    instructionLimit_ = limit;
+    log("info", limit ? QString("instruction limit: %1").arg(limit)
+                        : QString("instruction limit: unlimited"));
+}
+
 void EmulatorWorker::setAnalysisData(const QJsonObject& analysis)
 {
     analysisData_ = analysis;
@@ -139,6 +147,11 @@ void EmulatorWorker::installBreakpointCheck()
 void EmulatorWorker::runIgnoringBreakpoints(int count)
 {
     if (!machine_) return;
+    if (instructionLimit_) {
+        const quint64 done = machine_->cpu().instructions();
+        if (done >= instructionLimit_) return;
+        count = (int)std::min<quint64>((quint64)std::max(1, count), instructionLimit_ - done);
+    }
     machine_->clearBreakHit();
     machine_->setBreakpointCheck(nullptr);
     machine_->runSlice(std::max(1, count));
@@ -1162,17 +1175,27 @@ QJsonObject EmulatorWorker::mcpTool(const QString& tool, const QJsonObject& args
         if (running_) return mcpErr("pause the machine before run_until");
         quint64 target = mcpAddr(args, "address");
         qint64 budget = std::clamp<qint64>(mcpInt(args, "max_instructions", 5000000), 1, 200000000);
+        const quint64 start = machine_->cpu().instructions();
+        if (instructionLimit_) {
+            if (start >= instructionLimit_) {
+                log("info", QString("instruction limit reached (%1)").arg(instructionLimit_));
+                return mcpOk(machineStateJson());
+            }
+            budget = (qint64)std::min<quint64>((quint64)budget, instructionLimit_ - start);
+        }
         bool hit = false;
         qint64 done = 0;
-        machine_->setBreakpointCheck(nullptr);
         machine_->clearBreakHit();
+        machine_->setBreakpointCheck([target](quint64 rip) { return rip == target; });
         while (done < budget) {
             if (machine_->cpu().r.rip == target) { hit = true; break; }
             if (machine_->faulted() || machine_->finished()) break;
             int chunk = (int)std::min<qint64>(100000, budget - done);
             machine_->runSlice(chunk);
-            done += chunk;
+            done = (qint64)(machine_->cpu().instructions() - start);
+            if (machine_->breakHit()) { hit = true; break; }
         }
+        machine_->clearBreakHit();
         installBreakpointCheck();
         pumpMachine();
         QJsonObject r = machineStateJson();
@@ -1494,20 +1517,20 @@ void EmulatorWorker::onTick()
     qint64 now = QDateTime::currentMSecsSinceEpoch();
 
     if (running_) {
-        const int budget = std::clamp(120000 * speedPercent_ / 100, 500, 2000000);
-        machine_->runSlice(budget);
+        int budget = std::clamp(120000 * speedPercent_ / 100, 500, 2000000);
+        const quint64 executed = machine_->cpu().instructions();
+        if (instructionLimit_ && executed >= instructionLimit_) {
+            budget = 0;
+        } else if (instructionLimit_) {
+            const quint64 remaining = instructionLimit_ - executed;
+            budget = (int)std::min<quint64>((quint64)budget, remaining);
+        }
+        if (budget > 0) machine_->runSlice(budget);
         // Drain network notices before the exit line so the console reads in
         // the order things actually happened.
         for (const std::string& n : machine_->takeNotices())
             log("net", QString::fromStdString(n));
-        if (machine_->breakHit()) {
-            running_ = false;
-            log("info", QString("breakpoint hit at 0x%1")
-                            .arg(machine_->breakRip(), 16, 16, QChar('0')));
-            emit stateChanged(false);
-            emit breakpointHit(machine_->breakRip());
-            pumpMachine();
-        } else if (machine_->faulted()) {
+        if (machine_->faulted()) {
             running_ = false;
             log("error", "execution fault: " + QString::fromStdString(machine_->error()));
             emit stateChanged(false);
@@ -1518,6 +1541,19 @@ void EmulatorWorker::onTick()
             emit stateChanged(false);
             emit processExited(QString("process exited (code %1)")
                                    .arg(machine_->exitCode()));
+        } else if (instructionLimit_ && machine_->cpu().instructions() >= instructionLimit_) {
+            running_ = false;
+            log("info", QString("instruction limit reached (%1)")
+                            .arg(instructionLimit_));
+            emit stateChanged(false);
+            pumpMachine();
+        } else if (machine_->breakHit()) {
+            running_ = false;
+            log("info", QString("breakpoint hit at 0x%1")
+                            .arg(machine_->breakRip(), 16, 16, QChar('0')));
+            emit stateChanged(false);
+            emit breakpointHit(machine_->breakRip());
+            pumpMachine();
         }
     }
 

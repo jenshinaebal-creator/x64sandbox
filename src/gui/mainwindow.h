@@ -155,6 +155,7 @@ private:
     QLabel* iocChip_ = nullptr;
     QLabel* queueChip_ = nullptr;
     QComboBox* speedCombo_ = nullptr;
+    QLineEdit* instrLimitEdit_ = nullptr;
     QLineEdit* quickFilter_ = nullptr;
     QTimer* fileRefresh_ = nullptr;
     QTimer* renderTimer_ = nullptr;

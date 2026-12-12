@@ -181,6 +181,8 @@ public:
     u64 callGuestFunction(u64 fn, const std::vector<u64>& args,
                           u32 maxInstructions = 500000, bool* ok = nullptr);
     bool runThreadUntilExit(u32 tid, u32 maxInstructions = 4000000);
+    bool threadAlive(u32 tid) const;
+    u32 threadExitCode(u32 tid) const;
 
     // Last error (mirrors TEB)
     void setLastError(u32 e);
@@ -191,6 +193,8 @@ public:
     // Handled by the CPU when RIP hits an API stub or a syscall executes.
     bool handleStub(u64 addr);
     void handleSyscall(u32 ssn);
+    void handleInt2e(u32 ssn);
+    void initStaticTls(u64 teb);
 
     // Bytes returned by recv. Execution landing here means the guest is
     // running attacker data, which changes how a fault should be read.
@@ -283,6 +287,8 @@ private:
     u64 arenaNext_ = 0;
     u64 arenaEnd_ = 0;
     u64 tebArenaNext_ = 0;
+    bool tlsIndexAssigned_ = false;
+    std::set<std::string> loadingModules_;
     u64 stackTop_ = 0;
     u64 stackLow_ = 0;
     u64 tlsSentinel_ = 0;

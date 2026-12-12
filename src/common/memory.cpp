@@ -40,6 +40,7 @@ Page& Memory::get_or_create(u64 pageNo, u8 perm, bool zero)
 
 bool Memory::map(u64 addr, u64 size, u8 perm, bool zero)
 {
+    (void)zero; // newly created pages are zero-initialised; overlays keep bytes
     if (size == 0) return true;
     u64 begin = addr & PAGE_MASK;
     u64 end   = (addr + size + PAGE_SIZE - 1) & PAGE_MASK;
@@ -49,7 +50,8 @@ bool Memory::map(u64 addr, u64 size, u8 perm, bool zero)
         if (it == pages_.end()) {
             get_or_create(p, perm, true);
         } else {
-            if (zero) std::memset(it->second.data.get(), 0, PAGE_SIZE);
+            // Existing bytes belong to an earlier mapping; overlays must not
+            // erase them. The header is page-shared with the first section.
             it->second.perm = perm;
         }
     }

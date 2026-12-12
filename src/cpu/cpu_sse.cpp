@@ -6,6 +6,20 @@
 
 namespace emu::detail {
 
+namespace {
+// ModRM register operands with 8-bit size must go through the AH/CH/DH/BH
+// aware accessors unless a REX prefix selected SPL/BPL/SIL/DIL.
+inline u64 get_gpr_maybe8(CPU& c, int idx, int size)
+{
+    return size == 1 ? c.get_reg8(idx) : c.get_reg(idx, size);
+}
+inline void set_gpr_maybe8(CPU& c, int idx, int size, u64 v)
+{
+    if (size == 1) c.set_reg8(idx, v);
+    else c.set_reg(idx, size, v);
+}
+} // namespace
+
 std::string reg_name(int idx, int size, bool rex)
 {
     static const char* n64[16] = {"rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi",
@@ -74,7 +88,7 @@ bool parse_modrm(DecodeCtx& c, RM& m)
     } else if (rm == 5 && mod == 0) {
         u32 disp = 0;
         if (!c.imm32(disp)) return false;
-        if (c.mode64) {
+        if (c.mode64 && !c.addr32) {
             m.ripRel = true;
             m.ripDisp = (s32)disp;
         } else {
@@ -256,7 +270,7 @@ static inline void setf64(u128& v, int lane, double d)
 
 static void set_sse_compare_flags(CPU& cpu, double x, double y)
 {
-    cpu.r.rflags &= ~(u64)(FLAG_CF | FLAG_ZF | FLAG_PF | FLAG_OF | FLAG_SF);
+    cpu.r.rflags &= ~(u64)(FLAG_CF | FLAG_ZF | FLAG_PF | FLAG_OF | FLAG_SF | FLAG_AF);
     if (std::isnan(x) || std::isnan(y)) {
         cpu.r.rflags |= FLAG_CF | FLAG_ZF | FLAG_PF;
     } else if (x < y) {
@@ -442,8 +456,12 @@ bool exec_map2(DecodeCtx& c)
     }
     case 0x05: {
         u32 ssn = (u32)cpu.get_reg(RAX, 4);
+        // SYSCALL architected state: return RIP in RCX, RFLAGS in R11.
+        const u64 nextRip = c.ip;
+        cpu.set_reg(RCX, 8, nextRip);
+        cpu.set_reg(R11, 8, cpu.r.rflags);
         if (cpu.onSyscall) cpu.onSyscall(ssn);
-        else cpu.r.rip = cpu.get_reg(RCX, 8);
+        else cpu.r.rip = nextRip;
         c.ip = cpu.r.rip;
         T("syscall " + hex(ssn));
         break;
@@ -452,7 +470,13 @@ bool exec_map2(DecodeCtx& c)
     case 0x08: T("invd"); break;
     case 0x09: T("wbinvd"); break;
     case 0x0B: c.faulted = true; c.fault = "UD2 executed"; break;
-    case 0x0D: T("prefetchw"); break;
+    case 0x0D: { // prefetchw
+        RM m;
+        if (!parse_modrm(c, m)) break;
+        (void)rm_ea(c, m);
+        T("prefetchw");
+        break;
+    }
     case 0x0E: T("femms"); break;
     case 0x1E: {
         RM m;
@@ -663,7 +687,21 @@ bool exec_map2(DecodeCtx& c)
         cpu.set_reg(RDX, 8, 0);
         T("rdpmc");
         break;
-    case 0x34: T("sysenter"); break;
+    case 0x34: {
+        // 32-bit fast syscall: EDX = user ESP, ECX = return EIP, EAX = SSN.
+        if (cpu.onInt2e && !cpu.mode64()) {
+            const u32 ssn = (u32)cpu.get_reg(RAX, 4);
+            const u64 userEsp = cpu.get_reg(RDX, 4);
+            const u64 retEip = cpu.get_reg(RCX, 4);
+            cpu.r.gpr[RSP] = userEsp;
+            cpu.onInt2e(ssn);
+            cpu.r.gpr[RSP] = userEsp;
+            cpu.r.rip = retEip;
+            c.ip = retEip;
+        }
+        T("sysenter");
+        break;
+    }
     case 0x35: T("sysexit"); break;
     case 0x37: T("getsec"); break;
     case 0x38: return exec_map3(c);
@@ -839,13 +877,27 @@ bool exec_map2(DecodeCtx& c)
         u128 b = 0;
         if (!read_rm_bytes(c, m, 16, b)) break;
         u128 r = 0;
-        if (c.repF3) {
-            for (int i = 0; i < 4; i++) setlane32(r, i, lane32(b, i));
-            for (int i = 0; i < 4; i++) setlane32(r, 4 + i, lane32(b, 4 + ((imm >> (2 * i)) & 3)));
-        } else if (c.repF2) {
-            for (int i = 0; i < 4; i++) setlane32(r, i, lane32(b, (imm >> (2 * i)) & 3));
-            for (int i = 4; i < 8; i++) setlane32(r, i, lane32(b, i));
-        } else {
+        if (c.repF3) { // pshufhw: low words copied, high words shuffled
+            for (int i = 0; i < 4; i++) {
+                const u16 w = (u16)(b >> (16 * i));
+                r |= (u128)w << (16 * i);
+            }
+            for (int i = 0; i < 4; i++) {
+                const int sel = 4 + ((imm >> (2 * i)) & 3);
+                const u16 w = (u16)(b >> (16 * sel));
+                r |= (u128)w << (16 * (4 + i));
+            }
+        } else if (c.repF2) { // pshuflw: low words shuffled, high copied
+            for (int i = 0; i < 4; i++) {
+                const int sel = (imm >> (2 * i)) & 3;
+                const u16 w = (u16)(b >> (16 * sel));
+                r |= (u128)w << (16 * i);
+            }
+            for (int i = 4; i < 8; i++) {
+                const u16 w = (u16)(b >> (16 * i));
+                r |= (u128)w << (16 * i);
+            }
+        } else { // pshufd: four dwords
             for (int i = 0; i < 4; i++) setlane32(r, i, lane32(b, (imm >> (2 * i)) & 3));
         }
         cpu.r.xmm[m.regField & 15].lo = (u64)r;
@@ -863,19 +915,25 @@ bool exec_map2(DecodeCtx& c)
         u128 v = ((u128)cpu.r.xmm[rm & 15].hi << 64) | cpu.r.xmm[rm & 15].lo;
         u128 r = v;
         int count = imm & 0xFF;
-        auto shl_lanes = [&](int bits, bool arith) {
-            r = v;
+        // mode: 0 = logical right, 1 = arithmetic right, 2 = left
+        auto shift_lanes = [&](int bits, int mode) {
+            r = 0;
             for (int i = 0; i < 128 / bits; i++) {
                 u64 mask = bits == 64 ? ~0ull : ((1ull << bits) - 1);
                 u64 x = (u64)(v >> (bits * i)) & mask;
                 u64 y;
-                if (count >= bits) y = (arith && (x >> (bits - 1) & 1)) ? mask : 0;
-                else if (arith) {
+                if (count >= bits) {
+                    if (mode == 1 && ((x >> (bits - 1)) & 1)) y = mask;
+                    else y = 0;
+                } else if (mode == 2) {
+                    y = (x << count) & mask;
+                } else if (mode == 1) {
                     s64 sx = (s64)(x & mask);
                     if (sx & (1ll << (bits - 1))) sx -= (1ll << bits);
                     y = (u64)(sx >> count) & mask;
-                } else y = (x >> count) & mask;
-                r &= ~((u128)mask << (bits * i));
+                } else {
+                    y = (x >> count) & mask;
+                }
                 r |= (u128)y << (bits * i);
             }
         };
@@ -884,13 +942,14 @@ bool exec_map2(DecodeCtx& c)
         } else if (op == 0x73 && reg == 7) {
             r = count < 16 ? (u128)(v << (count * 8)) : 0; // pslldq
         } else {
-            bool arith = (reg == 4);
-            int bits = (op == 0x71) ? 16 : (op == 0x72) ? 32 : 64;
-            shl_lanes(bits, arith);
+            const int bits = (op == 0x71) ? 16 : (op == 0x72) ? 32 : 64;
+            const int mode = reg == 2 ? 0 : reg == 4 ? 1 : 2;
+            shift_lanes(bits, mode);
         }
         cpu.r.xmm[rm & 15].lo = (u64)r;
         cpu.r.xmm[rm & 15].hi = (u64)(r >> 64);
-        T("packed shift");
+        T(std::string(op == 0x71 ? "psll/psrl/psra w" :
+                       op == 0x72 ? "psll/psrl/psra d" : "psll/psrl/psra q"));
         break;
     }
     case 0x74: case 0x75: case 0x76: {
@@ -998,6 +1057,7 @@ bool exec_map2(DecodeCtx& c)
         if (!c.imm32(rel)) { c.faulted = true; c.fault = "trunc"; break; }
         int cc = op & 0xF;
         u64 target = c.ip + (s64)(s32)rel;
+        if (!cpu.mode64()) target &= 0xFFFFFFFFull;
         T(std::string("j") + cond_name(cc) + " " + hex(target));
         if (eval_cc(cpu, cc)) c.ip = target;
         break;
@@ -1030,16 +1090,28 @@ bool exec_map2(DecodeCtx& c)
     case 0xA3: case 0xAB: case 0xB3: case 0xBB: {
         RM m;
         if (!parse_modrm(c, m)) break;
-        u64 v = 0;
         int size = osz;
-        if (!read_rm(m, size, v)) break;
-        u64 bit = cpu.get_reg(m.regField, size) & (size * 8 - 1);
+        const s64 bitReg = (s64)sext(cpu.get_reg(m.regField, size), size);
+        u64 v = 0;
+        u64 bit = 0;
+        u64 ea = 0;
+        if (m.isReg) {
+            if (!read_rm(m, size, v)) break;
+            bit = (u64)bitReg & (u64)(size * 8 - 1);
+        } else {
+            ea = rm_ea(c, m);
+            const int shift = size == 8 ? 6 : size == 4 ? 5 : 4;
+            ea += (u64)((bitReg >> shift) * size);
+            bit = (u64)bitReg & (u64)(size * 8 - 1);
+            if (!c.mem.read(ea, &v, (size_t)size)) break;
+        }
         cpu.setf(FLAG_CF, ((v >> bit) & 1) != 0);
         if (op != 0xA3) {
             if (op == 0xAB) v |= (1ull << bit);
             else if (op == 0xB3) v &= ~(1ull << bit);
             else v ^= (1ull << bit);
-            write_rm(m, size, v);
+            if (m.isReg) write_rm(m, size, v);
+            else c.mem.write(ea, &v, (size_t)size);
         }
         T(std::string(op == 0xA3 ? "bt " : op == 0xAB ? "bts " : op == 0xB3 ? "btr " : "btc ") + rmS(m, size) + ", " + regS(m.regField, size));
         break;
@@ -1064,50 +1136,57 @@ bool exec_map2(DecodeCtx& c)
     case 0xA4: case 0xA5: case 0xAC: case 0xAD: {
         RM m;
         if (!parse_modrm(c, m)) break;
-        u64 src = 0;
-        if (!read_rm(m, osz, src)) break;
+        u64 dst = 0;
+        if (!read_rm(m, osz, dst)) break;
+        const int bits = osz * 8;
         u64 count = 0;
         if (op == 0xA4 || op == 0xAC) { u8 b; if (!c.imm8(b)) break; count = b; }
-        else count = cpu.get_reg(RCX, 1) & 0x3F;
-        u64 dst = cpu.get_reg(m.regField, osz);
-        int bits = osz * 8;
+        else count = cpu.get_reg(RCX, 1);
+        count &= (bits == 64) ? 0x3F : 0x1F;
+        u64 src = cpu.get_reg(m.regField, osz);
         bool left = (op == 0xA4 || op == 0xA5);
-        u64 res;
-        if (count == 0) res = dst;
-        else if (left) res = (dst << count) | (src >> (bits - count));
-        else res = (dst >> count) | (src << (bits - count));
-        cpu.set_reg(m.regField, osz, res & width_mask(osz));
+        u64 res = dst;
         if (count) {
+            if (left) res = (dst << count) | (src >> (bits - count));
+            else res = (dst >> count) | (src << (bits - count));
+            res &= width_mask(osz);
             bool carry = left ? ((dst >> (bits - count)) & 1) : ((dst >> (count - 1)) & 1);
             cpu.setf(FLAG_CF, carry);
+            set_szp(cpu, res, osz);
+            if (count == 1) {
+                bool of = ((dst >> (bits - 1)) & 1) ^ ((res >> (bits - 1)) & 1);
+                cpu.setf(FLAG_OF, of);
+            }
         }
+        write_rm(m, osz, res);
         T("shld/shrd");
         break;
     }
     case 0xA8: cpu.push(0x2B); T("push gs"); break;
     case 0xA9: T("pop gs"); break;
     case 0xAE: {
-        u8 modrm = 0;
-        if (!c.fetch(modrm)) { c.faulted = true; break; }
-        int mod = modrm >> 6, reg = (modrm >> 3) & 7;
-        if (mod == 3) {
+        RM m;
+        if (!parse_modrm(c, m)) break;
+        const int reg = m.regField & 7;
+        if (m.isReg) {
             if (reg == 5) T("lfence");
             else if (reg == 6) T("mfence");
             else if (reg == 7) T("sfence");
-            else if (reg == 2) { cpu.r.mxcsr = 0x1F80; T("ldmxcsr"); }
-            else if (reg == 3) T("stmxcsr");
             else T("0fae");
         } else {
-            int rm = modrm & 7;
-            if (rm == 4) {
-                u8 sib;
-                if (!c.fetch(sib)) { c.faulted = true; break; }
-                int base = sib & 7;
-                if (base == 5 && mod == 0) { u32 d; if (!c.imm32(d)) { c.faulted = true; break; } }
-            } else if (rm == 5 && mod == 0) { u32 d; if (!c.imm32(d)) { c.faulted = true; break; } }
-            if (mod == 1) { u8 d; if (!c.fetch(d)) { c.faulted = true; break; } }
-            else if (mod == 2) { u32 d; if (!c.imm32(d)) { c.faulted = true; break; } }
-            T("fence/mxcsr mem");
+            const u64 ea = rm_ea(c, m);
+            if (reg == 2) {
+                u32 v = 0;
+                if (c.mem.read(ea, v)) cpu.r.mxcsr = v;
+                T("ldmxcsr");
+            } else if (reg == 3) {
+                c.mem.write(ea, cpu.r.mxcsr);
+                T("stmxcsr");
+            } else if (reg == 7) {
+                T("clflush");
+            } else {
+                T("0fae mem");
+            }
         }
         break;
     }
@@ -1132,14 +1211,14 @@ bool exec_map2(DecodeCtx& c)
         int size = (op == 0xB0) ? 1 : osz;
         u64 dst = 0;
         if (!read_rm(m, size, dst)) break;
-        u64 src = cpu.get_reg(m.regField, size);
+        u64 src = get_gpr_maybe8(cpu, m.regField, size);
         u64 acc = cpu.get_reg(RAX, size);
         bool equal = (dst & width_mask(size)) == (acc & width_mask(size));
         sub_flags(cpu, acc, dst, size, false);
         if (equal) {
             write_rm(m, size, src);
         } else {
-            cpu.set_reg(RAX, size, dst);
+            set_gpr_maybe8(cpu, RAX, size, dst);
         }
         T("cmpxchg");
         break;
@@ -1177,10 +1256,20 @@ bool exec_map2(DecodeCtx& c)
         u64 v = 0;
         if (!read_rm(m, osz, v)) break;
         u64 masked = v & width_mask(osz);
-        if (masked == 0) {
+        if (c.repF3) { // tzcnt / lzcnt: CF = source zero, ZF = result zero
+            u64 res = masked == 0 ? (u64)(osz * 8)
+                    : op == 0xBC ? (u64)__builtin_ctzll(masked)
+                                 : (u64)(__builtin_clzll(masked) - (64 - osz * 8));
+            cpu.set_reg(m.regField, osz, res);
+            cpu.setf(FLAG_CF, masked == 0);
+            cpu.setf(FLAG_ZF, res == 0);
+            cpu.setf(FLAG_OF, false);
+            cpu.setf(FLAG_SF, false);
+            cpu.setf(FLAG_AF, false);
+            cpu.setf(FLAG_PF, false);
+        } else if (masked == 0) {
             cpu.setf(FLAG_ZF, true);
-            if (c.repF3) cpu.set_reg(m.regField, osz, osz * 8);
-            else cpu.set_reg(m.regField, osz, 0);
+            cpu.set_reg(m.regField, osz, 0);
         } else {
             cpu.setf(FLAG_ZF, false);
             u64 res = op == 0xBC
@@ -1197,10 +1286,10 @@ bool exec_map2(DecodeCtx& c)
         int size = (op == 0xC0) ? 1 : osz;
         u64 dst = 0;
         if (!read_rm(m, size, dst)) break;
-        u64 src = cpu.get_reg(m.regField, size);
+        u64 src = get_gpr_maybe8(cpu, m.regField, size);
         u64 res = add_flags(cpu, dst, src, size, false);
         write_rm(m, size, res);
-        cpu.set_reg(m.regField, size, dst);
+        set_gpr_maybe8(cpu, m.regField, size, dst);
         T("xadd");
         break;
     }
@@ -1322,7 +1411,171 @@ bool exec_map2(DecodeCtx& c)
         T("bswap " + regS(reg, osz));
         break;
     }
-    case 0xD1: case 0xD2: case 0xD3: case 0xE1: case 0xE2: case 0xE3:
+    case 0xE3: { // pavgw
+        RM m;
+        if (!parse_modrm(c, m)) break;
+        u128 a = ((u128)cpu.r.xmm[m.regField & 15].hi << 64) | cpu.r.xmm[m.regField & 15].lo;
+        u128 b = 0;
+        if (!read_rm_bytes(c, m, 16, b)) break;
+        u128 r = 0;
+        for (int i = 0; i < 8; i++) {
+            const u32 x = (u16)(a >> (16 * i)), y = (u16)(b >> (16 * i));
+            r |= (u128)(u16)((x + y + 1) >> 1) << (16 * i);
+        }
+        cpu.r.xmm[m.regField & 15].lo = (u64)r;
+        cpu.r.xmm[m.regField & 15].hi = (u64)(r >> 64);
+        T("pavgw");
+        break;
+    }
+    case 0xE4: case 0xE5: { // pmulhuw / pmulhw
+        RM m;
+        if (!parse_modrm(c, m)) break;
+        u128 a = ((u128)cpu.r.xmm[m.regField & 15].hi << 64) | cpu.r.xmm[m.regField & 15].lo;
+        u128 b = 0;
+        if (!read_rm_bytes(c, m, 16, b)) break;
+        u128 r = 0;
+        for (int i = 0; i < 8; i++) {
+            const u16 x = (u16)(a >> (16 * i)), y = (u16)(b >> (16 * i));
+            u16 z;
+            if (op == 0xE4) z = (u16)(((u32)x * y) >> 16);
+            else z = (u16)(((s32)(s16)x * (s32)(s16)y) >> 16);
+            r |= (u128)z << (16 * i);
+        }
+        cpu.r.xmm[m.regField & 15].lo = (u64)r;
+        cpu.r.xmm[m.regField & 15].hi = (u64)(r >> 64);
+        T(op == 0xE4 ? "pmulhuw" : "pmulhw");
+        break;
+    }
+    case 0xC3: { // movnti
+        RM m;
+        if (!parse_modrm(c, m)) break;
+        if (m.isReg) { c.faulted = true; c.fault = "movnti requires memory"; break; }
+        const int size = (c.rexPresent && (c.rex & 8)) ? 8 : 4;
+        const u64 v = cpu.get_reg(m.regField, size);
+        if (!rm_write(c, m, size, v)) { c.faulted = true; c.fault = "movnti fault"; break; }
+        T("movnti");
+        break;
+    }
+    case 0xF7: { // maskmovdqu (66 form)
+        if (!c.op16) { c.faulted = true; c.fault = "unsupported 0F F7 without 66"; break; }
+        RM m;
+        if (!parse_modrm(c, m)) break;
+        u128 maskv = 0;
+        if (!read_rm_bytes(c, m, 16, maskv)) { c.faulted = true; c.fault = "maskmov read fault"; break; }
+        const u128 src = ((u128)cpu.r.xmm[m.regField & 15].hi << 64) | cpu.r.xmm[m.regField & 15].lo;
+        const u64 di = cpu.get_reg(RDI, cpu.mode64() ? 8 : 4);
+        for (int i = 0; i < 16; i++) {
+            if (!((maskv >> (8 * i + 7)) & 1)) continue;
+            const u8 v = (u8)(src >> (8 * i));
+            if (!c.mem.write(di + (u64)i, v)) { c.faulted = true; c.fault = "maskmov write fault"; break; }
+        }
+        T("maskmovdqu");
+        break;
+    }
+    case 0xE7: { // movntdq
+        RM m;
+        if (!parse_modrm(c, m)) break;
+        u128 v = ((u128)cpu.r.xmm[m.regField & 15].hi << 64) | cpu.r.xmm[m.regField & 15].lo;
+        if (!write_rm_bytes(c, m, 16, v)) { c.faulted = true; c.fault = "movntdq fault"; break; }
+        T("movntdq");
+        break;
+    }
+    case 0xF4: { // pmuludq
+        RM m;
+        if (!parse_modrm(c, m)) break;
+        u128 a = ((u128)cpu.r.xmm[m.regField & 15].hi << 64) | cpu.r.xmm[m.regField & 15].lo;
+        u128 b = 0;
+        if (!read_rm_bytes(c, m, 16, b)) break;
+        u128 r = 0;
+        setlane64(r, 0, (u64)lane32(a, 0) * lane32(b, 0));
+        setlane64(r, 1, (u64)lane32(a, 2) * lane32(b, 2));
+        cpu.r.xmm[m.regField & 15].lo = (u64)r;
+        cpu.r.xmm[m.regField & 15].hi = (u64)(r >> 64);
+        T("pmuludq");
+        break;
+    }
+    case 0xF5: { // pmaddwd
+        RM m;
+        if (!parse_modrm(c, m)) break;
+        u128 a = ((u128)cpu.r.xmm[m.regField & 15].hi << 64) | cpu.r.xmm[m.regField & 15].lo;
+        u128 b = 0;
+        if (!read_rm_bytes(c, m, 16, b)) break;
+        u128 r = 0;
+        for (int i = 0; i < 4; i++) {
+            const s32 p0 = (s16)(a >> (32 * i)) * (s16)(b >> (32 * i));
+            const s32 p1 = (s16)(a >> (32 * i + 16)) * (s16)(b >> (32 * i + 16));
+            setlane32(r, i, (u32)(p0 + p1));
+        }
+        cpu.r.xmm[m.regField & 15].lo = (u64)r;
+        cpu.r.xmm[m.regField & 15].hi = (u64)(r >> 64);
+        T("pmaddwd");
+        break;
+    }
+    case 0xF6: { // psadbw
+        RM m;
+        if (!parse_modrm(c, m)) break;
+        u128 a = ((u128)cpu.r.xmm[m.regField & 15].hi << 64) | cpu.r.xmm[m.regField & 15].lo;
+        u128 b = 0;
+        if (!read_rm_bytes(c, m, 16, b)) break;
+        u128 r = 0;
+        for (int half = 0; half < 2; half++) {
+            u32 sum = 0;
+            for (int i = 0; i < 8; i++) {
+                const int shift = half * 64 + i * 8;
+                const int x = (u8)(a >> shift), y = (u8)(b >> shift);
+                sum += (u32)std::abs(x - y);
+            }
+            r |= (u128)(u16)sum << (64 * half);
+        }
+        cpu.r.xmm[m.regField & 15].lo = (u64)r;
+        cpu.r.xmm[m.regField & 15].hi = (u64)(r >> 64);
+        T("psadbw");
+        break;
+    }
+    case 0xC4: { // pinsrw
+        RM m;
+        if (!parse_modrm(c, m)) break;
+        u8 imm = 0;
+        if (!c.imm8(imm)) break;
+        u64 v = 0;
+        if (!read_rm(m, 2, v)) break;
+        const int lane = imm & 7;
+        u128 a = ((u128)cpu.r.xmm[m.regField & 15].hi << 64) | cpu.r.xmm[m.regField & 15].lo;
+        a &= ~((u128)0xFFFF << (16 * lane));
+        a |= (u128)(u16)v << (16 * lane);
+        cpu.r.xmm[m.regField & 15].lo = (u64)a;
+        cpu.r.xmm[m.regField & 15].hi = (u64)(a >> 64);
+        T("pinsrw");
+        break;
+    }
+    case 0xC5: { // pextrw
+        RM m;
+        if (!parse_modrm(c, m)) break;
+        u8 imm = 0;
+        if (!c.imm8(imm)) break;
+        u128 a = ((u128)cpu.r.xmm[m.regField & 15].hi << 64) | cpu.r.xmm[m.regField & 15].lo;
+        const u64 v = (a >> (16 * (imm & 7))) & 0xFFFF;
+        if (m.isReg) rm_write(c, m, 4, v);
+        else rm_write(c, m, 2, v);
+        T("pextrw");
+        break;
+    }
+    case 0x18: { // prefetch: decode and ignore
+        RM m;
+        if (!parse_modrm(c, m)) break;
+        (void)rm_ea(c, m);
+        T("prefetch");
+        break;
+    }
+    case 0x2B: { // movntps
+        RM m;
+        if (!parse_modrm(c, m)) break;
+        u128 v = ((u128)cpu.r.xmm[m.regField & 15].hi << 64) | cpu.r.xmm[m.regField & 15].lo;
+        if (!write_rm_bytes(c, m, 16, v)) { c.faulted = true; c.fault = "movntps fault"; break; }
+        T("movntps");
+        break;
+    }
+    case 0xD1: case 0xD2: case 0xD3: case 0xE1: case 0xE2:
     case 0xF1: case 0xF2: case 0xF3: {
         RM m;
         if (!parse_modrm(c, m)) break;
@@ -1354,7 +1607,7 @@ bool exec_map2(DecodeCtx& c)
         T("psll/psrl/psra");
         break;
     }
-    case 0xD4: case 0xDC: case 0xDD: case 0xEC: case 0xED:
+    case 0xD4: case 0xD5: case 0xDC: case 0xDD: case 0xEC: case 0xED:
     case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDE: case 0xDF:
     case 0xE8: case 0xE9: case 0xEA: case 0xEB: case 0xEE: case 0xEF:
     case 0xF8: case 0xF9: case 0xFA: case 0xFB: case 0xFC: case 0xFD: case 0xFE: {
@@ -1374,7 +1627,11 @@ bool exec_map2(DecodeCtx& c)
                 r = (r & ~((u128)0xFFFF << (16 * i))) | ((u128)(u16)(x * y) << (16 * i));
             }
         } else if (op == 0xE5) {
-            for (int i = 0; i < 4; i++) setlane32(r, i, (u32)((u64)lane32(a,i) * lane32(b,i)));
+            for (int i = 0; i < 8; i++) {
+                s32 x = (s16)(u16)(a >> (16 * i));
+                s32 y = (s16)(u16)(b >> (16 * i));
+                r = (r & ~((u128)0xFFFF << (16 * i))) | ((u128)(u16)((x * y) >> 16) << (16 * i));
+            }
         } else if (op == 0xE4) {
             for (int i = 0; i < 8; i++) {
                 u16 x = (u16)(a >> (16 * i)), y = (u16)(b >> (16 * i));
@@ -1425,10 +1682,17 @@ bool exec_map2(DecodeCtx& c)
             cpu.r.xmm[m.regField & 15].lo = (u64)r;
             cpu.r.xmm[m.regField & 15].hi = (u64)(r >> 64);
             T("cvtdq2pd");
+        } else if (c.repF2) { // cvtpd2dq: MXCSR rounding (host default nearest)
+            if (!read_rm_bytes(c, m, 16, b)) break;
+            u128 r = 0;
+            for (int i = 0; i < 2; i++) setlane32(r, i, (u32)(s32)std::nearbyint(f64(b, i)));
+            cpu.r.xmm[m.regField & 15].lo = (u64)r;
+            cpu.r.xmm[m.regField & 15].hi = (u64)(r >> 64);
+            T("cvtpd2dq");
         } else if (c.op16) {
             if (!read_rm_bytes(c, m, 16, b)) break;
             u128 r = 0;
-            for (int i = 0; i < 2; i++) setlane32(r, i, (u32)(s32)llround(f64(b, i)));
+            for (int i = 0; i < 2; i++) setlane32(r, i, (u32)(s32)std::trunc(f64(b, i)));
             cpu.r.xmm[m.regField & 15].lo = (u64)r;
             cpu.r.xmm[m.regField & 15].hi = (u64)(r >> 64);
             T("cvttpd2dq");
@@ -1496,6 +1760,10 @@ bool exec_map3(DecodeCtx& c)
         if (!read_rm_bytes(c, m, 16, b)) break;
         cpu.setf(FLAG_ZF, (a & b) == 0);
         cpu.setf(FLAG_CF, (a & ~b) == 0);
+        cpu.setf(FLAG_OF, false);
+        cpu.setf(FLAG_SF, false);
+        cpu.setf(FLAG_AF, false);
+        cpu.setf(FLAG_PF, false);
         T("ptest");
         break;
     }
@@ -1549,23 +1817,42 @@ bool exec_map3(DecodeCtx& c)
         break;
     }
     case 0x30: case 0x31: case 0x32: case 0x33:
-    case 0x34: case 0x35: case 0x36: case 0x37: { // pmovzx
+    case 0x34: case 0x35: { // pmovzx
         RM m;
         if (!parse_modrm(c, m)) break;
         u128 b = 0;
         if (!read_rm_bytes(c, m, 8, b)) break;
+        int sb = 0, db = 0;
+        switch (op) {
+        case 0x30: sb = 1; db = 2; break;
+        case 0x31: sb = 1; db = 4; break;
+        case 0x32: sb = 1; db = 8; break;
+        case 0x33: sb = 2; db = 4; break;
+        case 0x34: sb = 2; db = 8; break;
+        default:   sb = 4; db = 8; break;
+        }
         u128 r = 0;
-        static const int srcBits[8] = {1, 2, 4, 1, 1, 2, 4, 8};
-        int sb = srcBits[op - 0x30];
-        int db = 8;
-        for (int i = 0; i < 128 / db && (i * sb) < 64; i++) {
-            u64 mask = (1ull << sb) - 1;
-            u64 x = ((u64)b >> (i * sb)) & mask;
-            r |= (u128)(x & mask) << (i * db);
+        const int elems = 128 / (db * 8);
+        const u64 mask = (1ull << (sb * 8)) - 1;
+        for (int i = 0; i < elems; i++) {
+            const u64 x = ((u64)b >> (i * sb * 8)) & mask;
+            r |= (u128)x << (i * db * 8);
         }
         cpu.r.xmm[m.regField & 15].lo = (u64)r;
         cpu.r.xmm[m.regField & 15].hi = (u64)(r >> 64);
         T("pmovzx");
+        break;
+    }
+    case 0x37: { // pcmpgtq
+        RM m;
+        if (!parse_modrm(c, m)) break;
+        u128 a = ((u128)cpu.r.xmm[m.regField & 15].hi << 64) | cpu.r.xmm[m.regField & 15].lo;
+        u128 b = 0;
+        if (!read_rm_bytes(c, m, 16, b)) break;
+        u128 r = sse_cmp_gt(a, b, 64, true);
+        cpu.r.xmm[m.regField & 15].lo = (u64)r;
+        cpu.r.xmm[m.regField & 15].hi = (u64)(r >> 64);
+        T("pcmpgtq");
         break;
     }
     case 0x40: { // pmulld
@@ -1582,10 +1869,35 @@ bool exec_map3(DecodeCtx& c)
         T("pmulld");
         break;
     }
-    case 0xF0: case 0xF1: { // movbe
+    case 0xF0: case 0xF1: { // crc32 (F2) / movbe
         RM m;
         if (!parse_modrm(c, m)) break;
         bool rexW = c.rexPresent && (c.rex & 8);
+        if (c.repF2) { // crc32
+            const int srcSize = op == 0xF0 ? 1 : (rexW ? 8 : (c.op16 ? 2 : 4));
+            const int dstSize = (op == 0xF1 && rexW) ? 8 : 4;
+            u64 src = 0;
+            if (!rm_read(c, m, srcSize, src)) break;
+            u64 crc = cpu.get_reg(m.regField, dstSize) & width_mask(dstSize);
+            if (dstSize == 8) {
+                for (int i = 0; i < srcSize; i++) {
+                    crc ^= (src >> (8 * i)) & 0xFF;
+                    for (int b = 0; b < 8; b++)
+                        crc = (crc >> 1) ^ ((crc & 1) ? 0x82F63B78ull : 0);
+                }
+            } else {
+                u32 c32 = (u32)crc;
+                for (int i = 0; i < srcSize; i++) {
+                    c32 ^= (u32)((src >> (8 * i)) & 0xFF);
+                    for (int b = 0; b < 8; b++)
+                        c32 = (c32 >> 1) ^ ((c32 & 1) ? 0x82F63B78u : 0);
+                }
+                crc = c32;
+            }
+            cpu.set_reg(m.regField, dstSize, crc);
+            T("crc32");
+            break;
+        }
         int size = rexW ? 8 : c.op16 ? 2 : 4;
         if (op == 0xF0) {
             u64 v = 0;
@@ -1605,18 +1917,21 @@ bool exec_map3(DecodeCtx& c)
         }
         break;
     }
-    case 0xF6: { // adcx
+    case 0xF6: { // adcx (F3) / adox (F2)
         RM m;
         if (!parse_modrm(c, m)) break;
         int size = c.rexPresent && (c.rex & 8) ? 8 : 4;
         u64 v = 0;
         if (!rm_read(c, m, size, v)) break;
         u64 a = cpu.get_reg(m.regField, size);
-        u64 carry = cpu.cf() ? 1 : 0;
+        const bool useOf = c.repF3; // ADOX is F3, ADCX is 66/F2
+        u64 carry = (useOf ? cpu.of() : cpu.cf()) ? 1 : 0;
         u128 sum = (u128)a + v + carry;
         cpu.set_reg(m.regField, size, (u64)sum & width_mask(size));
-        cpu.setf(FLAG_CF, (u64)(sum >> (size * 8)) != 0);
-        T("adcx");
+        const bool overflow = (u64)(sum >> (size * 8)) != 0;
+        if (useOf) cpu.setf(FLAG_OF, overflow);
+        else cpu.setf(FLAG_CF, overflow);
+        T(useOf ? "adox" : "adcx");
         break;
     }
     default:
@@ -1635,20 +1950,18 @@ bool exec_map4(DecodeCtx& c)
     auto T = [&](std::string t) { c.text = std::move(t); };
 
     switch (op) {
-    case 0x0F: { // palignr
+    case 0x0F: { // palignr: dest is high half, source is low half
         RM m;
         if (!parse_modrm(c, m)) break;
         u8 imm = 0;
         if (!c.imm8(imm)) break;
-        u128 a = ((u128)cpu.r.xmm[m.regField & 15].hi << 64) | cpu.r.xmm[m.regField & 15].lo;
-        u128 b = 0;
-        if (!read_rm_bytes(c, m, 16, b)) break;
+        u128 dst = ((u128)cpu.r.xmm[m.regField & 15].hi << 64) | cpu.r.xmm[m.regField & 15].lo;
+        u128 src = 0;
+        if (!read_rm_bytes(c, m, 16, src)) break;
         u128 r = 0;
-        int shift = imm & 0xFF;
-        if (shift < 16) {
-            if (shift == 0) r = a;
-            else r = (a >> (shift * 8)) | (b << (128 - shift * 8));
-        }
+        const int shift = imm & 0xFF;
+        if (shift == 0) r = src;
+        else if (shift < 16) r = (src >> (shift * 8)) | (dst << (128 - shift * 8));
         cpu.r.xmm[m.regField & 15].lo = (u64)r;
         cpu.r.xmm[m.regField & 15].hi = (u64)(r >> 64);
         T("palignr");
@@ -1713,6 +2026,148 @@ bool exec_map4(DecodeCtx& c)
         cpu.r.xmm[m.regField & 15].lo = (u64)r;
         cpu.r.xmm[m.regField & 15].hi = (u64)(r >> 64);
         T("round");
+        break;
+    }
+    case 0x60: case 0x61: case 0x62: case 0x63: { // pcmp[ei]str[im]
+        RM m;
+        if (!parse_modrm(c, m)) break;
+        u8 imm = 0;
+        if (!c.imm8(imm)) break;
+        u128 a = ((u128)cpu.r.xmm[m.regField & 15].hi << 64) | cpu.r.xmm[m.regField & 15].lo;
+        u128 b = 0;
+        if (!read_rm_bytes(c, m, 16, b)) { c.faulted = true; c.fault = "pcmpstr read fault"; break; }
+
+        const bool is_word = (imm & 1) != 0;
+        const bool is_signed = (imm & 2) != 0;
+        const int agg = (imm >> 2) & 3;
+        const int polarity = (imm >> 4) & 3;
+        const bool selectHigh = (imm & 0x40) != 0;
+        const int n = is_word ? 8 : 16;
+        const u32 allMask = (n == 16) ? 0xFFFFu : 0xFFu;
+
+        auto element = [&](u128 v, int idx) -> s64 {
+            if (is_word) {
+                u64 w = (u64)((v >> (idx * 16)) & 0xFFFF);
+                return is_signed ? (s64)(s16)w : (s64)w;
+            }
+            u64 byte = (u64)((v >> (idx * 8)) & 0xFF);
+            return is_signed ? (s64)(s8)byte : (s64)byte;
+        };
+        auto isNull = [&](u128 v, int idx) -> bool { return element(v, idx) == 0; };
+
+        u64 len1 = n;
+        u64 len2 = n;
+        if (op == 0x61 || op == 0x60) {
+            // Explicit length: absolute value of EAX/EDX (RAX/RDX with REX.W),
+            // saturated at the register width.
+            auto absLen = [&](int reg) -> u64 {
+                s64 raw;
+                if (c.mode64 && c.rexPresent && (c.rex & 8))
+                    raw = (s64)cpu.r.gpr[reg];
+                else
+                    raw = (s64)(s32)cpu.r.gpr[reg];
+                if (raw == INT64_MIN) return (u64)n;
+                u64 v = raw < 0 ? (u64)(-raw) : (u64)raw;
+                return std::min<u64>(v, (u64)n);
+            };
+            len1 = absLen(RAX);
+            len2 = absLen(RDX);
+        } else {
+            for (int i = 0; i < n; i++) if (isNull(a, i)) { len1 = (u64)i; break; }
+            for (int i = 0; i < n; i++) if (isNull(b, i)) { len2 = (u64)i; break; }
+        }
+
+        u32 intres = 0;
+        for (int j = 0; j < n; j++) {
+            bool bit = false;
+            switch (agg) {
+            case 0: // equal any
+                for (int i = 0; i < (int)len1; i++) {
+                    if ((u64)j < len2 && element(a, i) == element(b, j)) { bit = true; break; }
+                }
+                break;
+            case 1: // ranges: (low, high) pairs in the first operand
+                for (int i = 0; i + 1 < (int)len1; i += 2) {
+                    if ((u64)j < len2) {
+                        s64 y = element(b, j);
+                        if (element(a, i) <= y && y <= element(a, i + 1)) { bit = true; break; }
+                    }
+                }
+                break;
+            case 2: // equal each, position by position
+                if ((u64)j < len1 && (u64)j < len2) bit = element(a, j) == element(b, j);
+                else if ((u64)j >= len1 && (u64)j >= len2) bit = true;
+                break;
+            default: { // equal ordered: first operand as substring of the second
+                bit = true;
+                int span = (int)std::min<u64>(len1, (u64)(n - j));
+                for (int i = 0; i < span; i++) {
+                    if ((u64)(j + i) >= len2 || element(a, i) != element(b, j + i)) {
+                        bit = false;
+                        break;
+                    }
+                }
+                break;
+            }
+            }
+            if (bit) intres |= 1u << j;
+        }
+
+        switch (polarity) {
+        case 1: // negated
+            intres = (~intres) & allMask;
+            break;
+        case 2: { // masked positive: keep only positions past the second string
+            u32 keep = 0;
+            for (int j = 0; j < n; j++) if ((u64)j >= len2) keep |= 1u << j;
+            intres &= keep;
+            break;
+        }
+        case 3: { // masked negative: flip only valid positions
+            u32 flip = 0;
+            for (int j = 0; j < n; j++) if ((u64)j < len2) flip |= 1u << j;
+            intres ^= flip;
+            intres &= allMask;
+            break;
+        }
+        default:
+            break;
+        }
+
+        cpu.setf(FLAG_CF, intres != 0);
+        cpu.setf(FLAG_ZF, len2 < (u64)n);
+        cpu.setf(FLAG_SF, len1 < (u64)n);
+        cpu.setf(FLAG_OF, (intres & 1) != 0);
+        cpu.setf(FLAG_AF, false);
+        cpu.setf(FLAG_PF, false);
+
+        const bool returnMask = (op == 0x60 || op == 0x62);
+        if (returnMask) {
+            u128 r = 0;
+            if (!selectHigh) {
+                r = (u128)intres;
+            } else {
+                for (int j = 0; j < n; j++) {
+                    if (!(intres & (1u << j))) continue;
+                    if (is_word) r |= (u128)0xFFFF << (j * 16);
+                    else r |= (u128)0xFF << (j * 8);
+                }
+            }
+            cpu.r.xmm[0].lo = (u64)r;
+            cpu.r.xmm[0].hi = (u64)(r >> 64);
+        } else {
+            int idx = n;
+            if (intres) {
+                if (selectHigh) {
+                    for (int j = n - 1; j >= 0; j--) if (intres & (1u << j)) { idx = j; break; }
+                } else {
+                    for (int j = 0; j < n; j++) if (intres & (1u << j)) { idx = j; break; }
+                }
+            }
+            cpu.set_reg(RCX, 4, (u64)idx);
+        }
+        T(op == 0x60 ? "pcmpestrm" : op == 0x61 ? "pcmpestri" :
+          op == 0x62 ? "pcmpistrm" : "pcmpistri");
         break;
     }
     default:

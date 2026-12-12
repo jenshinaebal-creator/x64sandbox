@@ -167,6 +167,8 @@ bool Environment::deleteFile(const std::string& path)
 
 bool Environment::createDirectory(const std::string& path)
 {
+    const std::string key = lower_ascii(normalizePath(path));
+    if (files_.find(key) != files_.end()) return false; // already exists
     addDir(path);
     return true;
 }
@@ -582,7 +584,7 @@ void Environment::reset()
     regKeys_.clear();
     handles_.clear();
     closedDescriptions_.clear();
-    nextHandle_ = 0x1A0;
+    nextHandle_ = 0x210;
     lastError_ = 0;
     pidCounter_ = 1000;
     tidCounter_ = 2000;

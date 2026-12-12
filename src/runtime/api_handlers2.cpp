@@ -510,6 +510,88 @@ void register_user32_anon(ApiRegistry& r)
             write_ansi_string(m, a[0], out, out.size() + 1);
             return out.size();
         });
+    add("wsprintfW",
+        {{"lpOut", ArgKind::OutputWide}, {"lpFmt", ArgKind::WideString},
+         {"arg1", ArgKind::Hex}, {"arg2", ArgKind::Hex}, {"arg3", ArgKind::Hex}},
+        [](Machine& m, const u64* a) -> u64 {
+            std::string fmt = wideArg(m, a[1], 4096);
+            int arg = 0;
+            auto next_arg = [&]() -> u64 {
+                u64 v = 0;
+                if (!m.is64()) {
+                    if (arg < 14) v = a[arg + 2];
+                } else if (arg == 0) v = a[2];
+                else if (arg == 1) v = a[3];
+                else if (arg == 2) v = a[4];
+                else {
+                    u64 sp = m.cpu().r.gpr[RSP];
+                    m.memory().read(sp + 0x28 + (u64)(arg - 2) * 8, v);
+                }
+                arg++;
+                return v;
+            };
+            std::string out;
+            for (size_t i = 0; i < fmt.size(); i++) {
+                if (fmt[i] != '%' || i + 1 >= fmt.size()) { out += fmt[i]; continue; }
+                size_t j = i + 1;
+                bool zero = false;
+                int width = 0;
+                while (j < fmt.size() &&
+                       (fmt[j] == '0' || fmt[j] == '-' || fmt[j] == '+' ||
+                        fmt[j] == ' ' || fmt[j] == '#')) {
+                    if (fmt[j] == '0') zero = true;
+                    j++;
+                }
+                while (j < fmt.size() && fmt[j] >= '0' && fmt[j] <= '9') {
+                    width = width * 10 + (fmt[j] - '0');
+                    j++;
+                }
+                while (j < fmt.size() &&
+                       (fmt[j] == 'l' || fmt[j] == 'h' || fmt[j] == 'I' ||
+                        fmt[j] == '6' || fmt[j] == '4')) j++;
+                if (j >= fmt.size()) { out += '%'; break; }
+                const char conv = fmt[j];
+                std::string piece;
+                if (conv == 's') {
+                    u64 p = next_arg();
+                    piece = p ? wideArg(m, p, 4096) : "(null)";
+                } else if (conv == 'S') {
+                    u64 p = next_arg();
+                    piece = p ? ansiArg(m, p, 4096) : "(null)";
+                } else if (conv == 'c') {
+                    std::wstring w(1, (wchar_t)(u16)next_arg());
+                    piece = utf16_to_utf8(w);
+                } else if (conv == 'C') {
+                    piece.push_back((char)(u8)next_arg());
+                } else if (conv == 'd' || conv == 'i') {
+                    piece = std::to_string((s64)(s32)next_arg());
+                } else if (conv == 'u') {
+                    piece = std::to_string((u32)next_arg());
+                } else if (conv == 'x' || conv == 'X') {
+                    u32 v = (u32)next_arg();
+                    const char* digits = conv == 'x' ? "0123456789abcdef" : "0123456789ABCDEF";
+                    do { piece.insert(piece.begin(), digits[v & 15]); v >>= 4; } while (v);
+                } else if (conv == '%') {
+                    out += '%';
+                    i = j;
+                    continue;
+                } else {
+                    out += '%';
+                    out += conv;
+                    i = j;
+                    continue;
+                }
+                if (zero && width > (int)piece.size()) {
+                    bool neg = !piece.empty() && piece[0] == '-';
+                    std::string pad((size_t)width - piece.size(), '0');
+                    piece = neg ? "-" + pad + piece.substr(1) : pad + piece;
+                }
+                out += piece;
+                i = j;
+            }
+            write_wide_string(m, a[0], out, 1024);
+            return (u64)utf8_to_utf16(out).size();
+        });
     add("GetWindowRect", {{"hWnd", ArgKind::Pointer}, {"lpRect", ArgKind::Pointer}},
         [](Machine& m, const u64* a) -> u64 {
             if (a[1]) {
@@ -1340,6 +1422,14 @@ void register_shell32_anon(ApiRegistry& r)
             if (a[3]) writeVal<u64>(m, a[3], p);
             return 0;
         });
+    add("SHGetFileInfoW",
+        {{"pszPath", ArgKind::WideString}, {"dwFileAttributes", ArgKind::Hex},
+         {"psfi", ArgKind::Pointer}, {"cbFileInfo", ArgKind::Decimal},
+         {"uFlags", ArgKind::Hex}},
+        [](Machine& m, const u64* a) -> u64 {
+            if (a[2] && a[3]) m.memory().zero(a[2], std::min<u64>(a[3], 0x400));
+            return 0;
+        });
     add("CoTaskMemFree", {{"pv", ArgKind::Pointer}},
         [](Machine&, const u64*) -> u64 { return 0; });
 }
@@ -1350,6 +1440,26 @@ void register_misc_anon(ApiRegistry& r)
                    ApiHandler fn, bool retBool = false) {
         r.add({mod, name, std::move(params), std::move(fn), false, retBool});
     };
+
+    // ole32: NSIS calls these through the IAT; stdcall cleanup needs the arity
+    // even when the implementation is a stub.
+    add("ole32.dll", "OleInitialize", {{"pvReserved", ArgKind::Pointer}},
+        [](Machine&, const u64*) -> u64 { return 0; });
+    add("ole32.dll", "OleUninitialize", {},
+        [](Machine&, const u64*) -> u64 { return 0; });
+
+    // comctl32 ordinal 17 is InitCommonControls (no arguments, void).
+    add("comctl32.dll", "#17", {},
+        [](Machine&, const u64*) -> u64 { return 0; });
+    add("comctl32.dll", "ImageList_Create",
+        {{"cx", ArgKind::Decimal}, {"cy", ArgKind::Decimal}, {"flags", ArgKind::Hex},
+         {"cInitial", ArgKind::Decimal}, {"cGrow", ArgKind::Decimal}},
+        [](Machine&, const u64*) -> u64 { return 0x1001; });
+    add("comctl32.dll", "ImageList_AddMasked",
+        {{"himl", ArgKind::Handle}, {"hbmImage", ArgKind::Handle}, {"crMask", ArgKind::Hex}},
+        [](Machine&, const u64*) -> u64 { return 0; });
+    add("comctl32.dll", "ImageList_Destroy", {{"himl", ArgKind::Handle}},
+        [](Machine&, const u64*) -> u64 { return 1; }, true);
 
     // version.dll
     add("version.dll", "GetFileVersionInfoSizeA",
@@ -1469,6 +1579,7 @@ void register_misc_anon(ApiRegistry& r)
          {"cbBuffer", ArgKind::Decimal}, {"dwFlags", ArgKind::Hex}},
         [](Machine& m, const u64* a) -> u64 {
             size_t n = (size_t)a[2];
+            if (n > 1024 * 1024) return 0xC000000D; // STATUS_INVALID_PARAMETER
             std::vector<u8> tmp(n);
             for (size_t i = 0; i < n; i++) tmp[i] = (u8)(rand() ^ (rand() >> 8));
             if (a[1] && n) m.memory().write(a[1], tmp.data(), n);
@@ -2105,6 +2216,319 @@ void register_msvcrt(ApiRegistry& r) { register_msvcrt_anon(r); }
 void register_shell32(ApiRegistry& r) { register_shell32_anon(r); }
 void register_misc(ApiRegistry& r) { register_misc_anon(r); register_crt_anon(r); }
 
+void register_fallback_stubs(ApiRegistry& r)
+{
+    // Imports that have no native handler still need a definition: in 32-bit
+    // mode the stub pops the arguments (stdcall), and the arity comes from
+    // params.size(). A missing definition leaves the argument bytes on the
+    // stack and the next `ret` jumps into one of them.
+    static const char* argNames[16] = {
+        "a0","a1","a2","a3","a4","a5","a6","a7",
+        "a8","a9","a10","a11","a12","a13","a14","a15"};
+    auto paramsFor = [](int argc) {
+        std::vector<ApiParam> p;
+        for (int i = 0; i < argc && i < 16; i++) p.push_back({argNames[i], ArgKind::Hex});
+        return p;
+    };
+    auto addRet = [&](const char* name, int argc, u64 ret, bool retBool = false) {
+        r.add({"compat.dll", name, paramsFor(argc),
+               [ret](Machine&, const u64*) -> u64 { return ret; }, false, retBool});
+    };
+    auto addFn = [&](const char* name, int argc, ApiHandler fn, bool retBool = false) {
+        r.add({"compat.dll", name, paramsFor(argc), std::move(fn), false, retBool});
+    };
+
+    addRet("RegEnumValueW", 8, 0);
+    addRet("RegEnumKeyW", 4, 0);
+    addRet("RegDeleteValueW", 2, 0);
+    addRet("RegDeleteKeyW", 2, 0);
+    addRet("LookupPrivilegeValueW", 3, 1);
+    addRet("SHGetPathFromIDListW", 2, 0);
+    addRet("SHBrowseForFolderW", 1, 0);
+    addRet("SHFileOperationW", 1, 0);
+    addRet("ShellExecuteExW", 1, 1);
+
+    addRet("MessageBoxIndirectW", 1, 1); // IDOK
+    addFn("GetDlgItemTextW", 4, [](Machine& m, const u64* a) -> u64 {
+        if (a[2] && a[3]) write_wide_string(m, a[2], "", (size_t)(u32)a[3]);
+        return 0;
+    });
+    addRet("SetDlgItemTextW", 3, 1);
+    addRet("CreatePopupMenu", 0, 0x00DC0002);
+    addRet("AppendMenuW", 4, 1);
+    addRet("TrackPopupMenu", 7, 0);
+    addRet("OpenClipboard", 1, 1);
+    addRet("EmptyClipboard", 0, 1);
+    addRet("CloseClipboard", 0, 1);
+    addRet("IsWindowVisible", 1, 1);
+    addRet("CallWindowProcW", 5, 0);
+    addRet("GetMessagePos", 0, 0);
+    addRet("CheckDlgButton", 3, 1);
+    addRet("SetCursor", 1, 1);
+    addRet("SetWindowPos", 7, 1);
+    addRet("GetWindowLongW", 2, 0);
+    addRet("IsWindowEnabled", 1, 1);
+    addRet("SetClassLongW", 3, 0);
+    addRet("GetSystemMenu", 2, 0);
+    addRet("EnableMenuItem", 3, 0);
+    addRet("ScreenToClient", 2, 1);
+    addRet("EndDialog", 2, 1);
+    addRet("RegisterClassW", 1, 1);
+    addRet("GetClassInfoW", 3, 0);
+    addRet("DialogBoxParamW", 5, 1);
+    addRet("ExitWindowsEx", 2, 0);
+    addRet("DestroyWindow", 1, 1);
+    addRet("CreateDialogParamW", 5, 0x00DC0004);
+    addRet("SetTimer", 4, 1);
+    addRet("SetWindowTextW", 2, 1);
+    addRet("PostQuitMessage", 1, 0);
+    addRet("SetForegroundWindow", 1, 1);
+    addRet("FindWindowExW", 4, 0);
+    addRet("IsWindow", 1, 1);
+    addRet("GetDlgItem", 2, 0);
+    addRet("SetWindowLongW", 3, 0);
+    addRet("LoadImageW", 6, 0x00DC0005);
+    addRet("EnableWindow", 2, 1);
+    addRet("InvalidateRect", 3, 1);
+    addRet("SendMessageW", 4, 0);
+    addRet("DefWindowProcW", 4, 0);
+    addRet("FillRect", 3, 1);
+    addRet("DrawTextW", 5, 0);
+    addRet("EndPaint", 2, 1);
+    addRet("DispatchMessageW", 1, 0);
+    addRet("CreateWindowExW", 12, 0x00DC0006);
+    addRet("PeekMessageW", 5, 0);
+
+    addRet("SetBkColor", 2, 0);
+    addRet("DeleteObject", 1, 1);
+    addRet("CreateBrushIndirect", 1, 0x00DC0007);
+    addRet("CreateFontIndirectW", 1, 0x00DC0008);
+    addRet("SetBkMode", 2, 1);
+    addRet("SetTextColor", 2, 0);
+
+    addRet("SetFileTime", 4, 1);
+    addRet("WritePrivateProfileStringW", 4, 1);
+    addRet("MoveFileExW", 3, 1);
+    // Common Win32 imports missing from the explicit handlers. Correct arity
+    // is what keeps 32-bit stdcall cleanup balanced; returns stay benign.
+    addRet("DeviceIoControl", 8, 0);
+    addRet("GetFileInformationByHandle", 2, 0);
+    addRet("GetFileInformationByHandleEx", 4, 0);
+    addRet("GetFileTime", 4, 1);
+    addRet("InitializeCriticalSectionAndSpinCount", 2, 1);
+    addRet("FlushInstructionCache", 3, 1);
+    addRet("QueryFullProcessImageNameW", 4, 0);
+    addRet("GetTimeZoneInformation", 1, 0);
+    addRet("SystemTimeToFileTime", 2, 1);
+    addRet("FileTimeToSystemTime", 2, 1);
+    addRet("FindFirstFileExW", 6, 0xFFFFFFFFFFFFFFFFull);
+    addRet("GetLogicalDriveStringsW", 2, 0);
+    addRet("CreateEventExW", 4, 0x00DC0010);
+    addRet("OpenEventW", 3, 0);
+    addRet("OpenMutexW", 3, 0);
+    addRet("WaitForMultipleObjectsEx", 5, 0);
+    addRet("CommandLineToArgvW", 2, 0);
+    addRet("GetWindowThreadProcessId", 2, 0);
+    addRet("PostMessageW", 4, 1);
+    addRet("GetMessageW", 4, 0);
+    addRet("GetLocaleInfoW", 4, 0);
+    addRet("CompareStringW", 6, 0);
+    addRet("GetCPInfo", 2, 0);
+    addRet("RegGetValueW", 7, 0xFFFFFFFFu);
+    addRet("RegQueryInfoKeyW", 12, 0);
+    addRet("RegEnumKeyExW", 8, 0);
+    addRet("GetLengthSid", 1, 0);
+    addRet("CopySid", 3, 0);
+    addRet("ConvertSidToStringSidW", 2, 0);
+    addRet("DuplicateTokenEx", 7, 0);
+    addRet("LogonUserW", 6, 0);
+    addRet("CryptDecodeObjectEx", 8, 0);
+    addRet("CryptEncrypt", 7, 0);
+    addRet("CryptDecrypt", 6, 0);
+    addRet("CertOpenSystemStoreW", 2, 0);
+    addRet("PathFileExistsW", 1, 1);
+    addRet("PathCombineW", 3, 0);
+    addRet("SysAllocString", 1, 0);
+    addRet("CoTaskMemAlloc", 1, 0);
+    addRet("IsOS", 1, 0);
+    addRet("SetDefaultDllDirectories", 1, 1);
+
+    // String and pointer APIs where a zero return would break the caller.
+    addFn("CharNextW", 1, [](Machine& m, const u64* a) -> u64 {
+        u16 c = 0;
+        if (!m.memory().read(a[0], c) || !c) return a[0];
+        if (c >= 0xD800 && c <= 0xDBFF) {
+            u16 lo = 0;
+            if (m.memory().read(a[0] + 2, lo) && lo >= 0xDC00 && lo <= 0xDFFF)
+                return a[0] + 4;
+        }
+        return a[0] + 2;
+    });
+    addFn("CharNextA", 1, [](Machine& m, const u64* a) -> u64 {
+        u8 c = 0;
+        if (!m.memory().read(a[0], c) || !c) return a[0];
+        return a[0] + 1;
+    });
+    addFn("CharPrevW", 2, [](Machine& m, const u64* a) -> u64 {
+        if (a[1] <= a[0] + 2) return a[0];
+        u16 prev = 0;
+        if (m.memory().read(a[1] - 2, prev) && prev >= 0xDC00 && prev <= 0xDFFF) {
+            u16 hi = 0;
+            if (m.memory().read(a[1] - 4, hi) && hi >= 0xD800 && hi <= 0xDBFF)
+                return a[1] - 4;
+        }
+        return a[1] - 2;
+    });
+
+    auto strcmpFn = [](bool wide, bool ci) {
+        return [wide, ci](Machine& m, const u64* a) -> u64 {
+            std::string x = wide ? wideArg(m, a[0]) : ansiArg(m, a[0]);
+            std::string y = wide ? wideArg(m, a[1]) : ansiArg(m, a[1]);
+            auto lower = [ci](unsigned char c) {
+                return ci ? (unsigned char)std::tolower(c) : c;
+            };
+            size_t n = std::min(x.size(), y.size());
+            for (size_t i = 0; i < n; i++) {
+                unsigned char cx = lower((unsigned char)x[i]);
+                unsigned char cy = lower((unsigned char)y[i]);
+                if (cx != cy) return (u64)(s64)((int)cx - (int)cy);
+            }
+            return (u64)(s64)((int)x.size() - (int)y.size());
+        };
+    };
+    addFn("lstrcmpW", 2, strcmpFn(true, false));
+    addFn("lstrcmpiW", 2, strcmpFn(true, true));
+    addFn("lstrcmpA", 2, strcmpFn(false, false));
+    addFn("lstrcmpiA", 2, strcmpFn(false, true));
+
+    addFn("lstrcatW", 2, [](Machine& m, const u64* a) -> u64 {
+        std::string s = wideArg(m, a[0]) + wideArg(m, a[1]);
+        write_wide_string(m, a[0], s, 4096);
+        return a[0];
+    });
+    addFn("GlobalLock", 1, [](Machine&, const u64* a) -> u64 { return a[0]; });
+    addFn("GlobalUnlock", 1, [](Machine&, const u64*) -> u64 { return 1; });
+    addFn("MulDiv", 3, [](Machine&, const u64* a) -> u64 {
+        s64 n = (s32)a[0], num = (s32)a[1], den = (s32)a[2];
+        if (!den) return 0xFFFFFFFFull;
+        __int128 v = (__int128)n * num;
+        if ((v >= 0) == (den > 0)) v += den / 2;
+        else v -= den / 2;
+        return (u64)(s64)(v / den);
+    });
+    addFn("CompareFileTime", 2, [](Machine& m, const u64* a) -> u64 {
+        u64 x = 0, y = 0;
+        m.memory().read(a[0], x);
+        m.memory().read(a[1], y);
+        return (u64)(s64)(x < y ? -1 : x > y ? 1 : 0);
+    });
+    addFn("GetExitCodeProcess", 2, [](Machine& m, const u64* a) -> u64 {
+        if (a[1]) writeVal<u32>(m, a[1], 259); // STILL_ACTIVE
+        return 1;
+    });
+    addFn("ExpandEnvironmentStringsW", 3, [](Machine& m, const u64* a) -> u64 {
+        std::string s = wideArg(m, a[0]);
+        size_t chars = utf8_to_utf16(s).size();
+        if (a[1] && a[2]) write_wide_string(m, a[1], s, (size_t)(u32)a[2]);
+        return (u64)chars + 1;
+    });
+    addFn("GetShortPathNameW", 3, [](Machine& m, const u64* a) -> u64 {
+        std::string s = wideArg(m, a[0]);
+        size_t chars = utf8_to_utf16(s).size();
+        if (a[1] && a[2]) write_wide_string(m, a[1], s, (size_t)(u32)a[2]);
+        return (u64)chars;
+    });
+    addFn("SearchPathW", 6, [](Machine& m, const u64* a) -> u64 {
+        std::string s = wideArg(m, a[1]);
+        if (a[2]) {
+            std::string ext = wideArg(m, a[2]);
+            if (!ext.empty() && ext[0] != '.') ext = "." + ext;
+            s += ext;
+        }
+        size_t chars = utf8_to_utf16(s).size();
+        if (a[4] && a[3]) write_wide_string(m, a[4], s, (size_t)(u32)a[3]);
+        if (a[5]) {
+            size_t slash = s.find_last_of("\\/");
+            writeVal<u32>(m, a[5], (u32)(a[4] + (slash == std::string::npos ? 0 : slash + 1) * 2));
+        }
+        return (u64)chars;
+    });
+    addFn("GetPrivateProfileStringW", 6, [](Machine& m, const u64* a) -> u64 {
+        std::string def = wideArg(m, a[2]);
+        if (a[3] && a[4]) write_wide_string(m, a[3], def, (size_t)(u32)a[4]);
+        return (u64)utf8_to_utf16(def).size();
+    });
+    addFn("GetSysColor", 1, [](Machine&, const u64* a) -> u64 {
+        switch (a[0]) {
+        case 15: return 0x00F0F0F0; // COLOR_BTNFACE
+        case 18: return 0x00000000; // COLOR_BTNTEXT
+        default: return 0;
+        }
+    });
+    addFn("GetDeviceCaps", 2, [](Machine&, const u64* a) -> u64 {
+        switch (a[1]) {
+        case 8: return 1920;  // HORZRES
+        case 10: return 1080; // VERTRES
+        case 12: return 32;   // BITSPIXEL
+        case 14: return 1;    // PLANES
+        case 88: case 90: return 96; // LOGPIXELSY/X
+        default: return 0;
+        }
+    });
+    addFn("SetClipboardData", 2, [](Machine&, const u64* a) -> u64 {
+        return a[1] ? 1 : 0;
+    });
+    addFn("LoadCursorW", 2, [](Machine&, const u64* a) -> u64 {
+        return a[1] ? a[1] : 1;
+    });
+    addFn("SelectObject", 2, [](Machine&, const u64* a) -> u64 {
+        return a[1] ? a[1] : 1;
+    });
+    addFn("BeginPaint", 2, [](Machine& m, const u64* a) -> u64 {
+        if (a[1]) {
+            m.memory().zero(a[1], 64);
+            writeVal<u32>(m, a[1], 0x00DC0009); // hdc
+        }
+        return 0x00DC0009;
+    });
+    addFn("SendMessageTimeoutW", 7, [](Machine& m, const u64* a) -> u64 {
+        if (a[6]) writeVal<u32>(m, a[6], 0);
+        return 1;
+    });
+    addFn("IIDFromString", 2, [](Machine& m, const u64* a) -> u64 {
+        std::string s = wideArg(m, a[0]);
+        unsigned char out[16] = {};
+        int hex[32] = {};
+        int n = 0;
+        for (char c : s) {
+            if (c == '{' || c == '-' || c == '}') continue;
+            int d = -1;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+            if (d < 0) continue;
+            if (n < 32) hex[n++] = d;
+        }
+        if (n < 32 || !a[1]) return 0x80070057u; // E_INVALIDARG
+        auto group = [&](int first, int count) -> unsigned {
+            unsigned v = 0;
+            for (int i = 0; i < count; i++) v = (v << 4) | (unsigned)hex[first + i];
+            return v;
+        };
+        const unsigned d1 = group(0, 8);
+        const unsigned d2 = group(8, 4);
+        const unsigned d3 = group(12, 4);
+        out[0] = (unsigned char)d1; out[1] = (unsigned char)(d1 >> 8);
+        out[2] = (unsigned char)(d1 >> 16); out[3] = (unsigned char)(d1 >> 24);
+        out[4] = (unsigned char)d2; out[5] = (unsigned char)(d2 >> 8);
+        out[6] = (unsigned char)d3; out[7] = (unsigned char)(d3 >> 8);
+        for (int i = 0; i < 8; i++)
+            out[8 + i] = (unsigned char)group(16 + i * 2, 2);
+        m.memory().write(a[1], out, 16);
+        return 0;
+    });
+}
+
 void register_all_apis(ApiRegistry& r)
 {
     register_kernel32(r);
@@ -2115,6 +2539,7 @@ void register_all_apis(ApiRegistry& r)
     register_msvcrt(r);
     register_shell32(r);
     register_misc(r);
+    register_fallback_stubs(r);
 }
 
 } // namespace emu
