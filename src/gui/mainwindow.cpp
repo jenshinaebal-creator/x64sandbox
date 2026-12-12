@@ -777,6 +777,7 @@ void MainWindow::onRenderTick()
     if (snapshotDirty_) {
         snapshotDirty_ = false;
         registers_->updateSnapshot(lastSnapshot_);
+        disasm_->setIs64(lastSnapshot_.is64);
         disasm_->setRip(lastSnapshot_.rip);
         statsLabel_->setText(
             QString("rip %1 · %2 instr · %3 thr")

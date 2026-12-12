@@ -35,12 +35,12 @@ bool parse_modrm(DecodeCtx& c, RM& m)
     int reg = (modrm >> 3) & 7;
     int rm = modrm & 7;
 
-    m.regField = reg | (c.rexPresent && (c.rex & 4) ? 8 : 0);
+    m.regField = reg | (c.mode64 && c.rexPresent && (c.rex & 4) ? 8 : 0);
     m.seg = c.seg;
 
     if (mod == 3) {
         m.isReg = true;
-        m.regIndex = rm | (c.rexPresent && (c.rex & 1) ? 8 : 0);
+        m.regIndex = rm | (c.mode64 && c.rexPresent && (c.rex & 1) ? 8 : 0);
         return true;
     }
 
@@ -50,15 +50,15 @@ bool parse_modrm(DecodeCtx& c, RM& m)
         m.scale = 1 << ((sib >> 6) & 3);
         int index = (sib >> 3) & 7;
         int base = sib & 7;
-        if (!(index == 4 && !(c.rexPresent && (c.rex & 2))))
-            m.indexReg = index | (c.rexPresent && (c.rex & 2) ? 8 : 0);
+        if (!(index == 4 && !(c.mode64 && c.rexPresent && (c.rex & 2))))
+            m.indexReg = index | (c.mode64 && c.rexPresent && (c.rex & 2) ? 8 : 0);
         if (base == 5 && mod == 0) {
             u32 disp = 0;
             if (!c.imm32(disp)) return false;
             m.absolute = true;
             m.absAddr = (u64)(s64)(s32)disp;
         } else {
-            m.baseReg = base | (c.rexPresent && (c.rex & 1) ? 8 : 0);
+            m.baseReg = base | (c.mode64 && c.rexPresent && (c.rex & 1) ? 8 : 0);
         }
         if (mod == 1) {
             u8 d = 0;
@@ -74,10 +74,15 @@ bool parse_modrm(DecodeCtx& c, RM& m)
     } else if (rm == 5 && mod == 0) {
         u32 disp = 0;
         if (!c.imm32(disp)) return false;
-        m.ripRel = true;
-        m.ripDisp = (s32)disp;
+        if (c.mode64) {
+            m.ripRel = true;
+            m.ripDisp = (s32)disp;
+        } else {
+            m.absolute = true;
+            m.absAddr = disp;
+        }
     } else {
-        m.baseReg = rm | (c.rexPresent && (c.rex & 1) ? 8 : 0);
+        m.baseReg = rm | (c.mode64 && c.rexPresent && (c.rex & 1) ? 8 : 0);
         if (mod == 1) {
             u8 d = 0;
             if (!c.fetch(d)) return false;
@@ -106,9 +111,10 @@ u64 rm_ea(const DecodeCtx& c, const RM& m)
         if (m.indexReg >= 0) ea += c.cpu.r.gpr[m.indexReg] * (u64)m.scale;
         if (m.hasDisp) ea += (u64)m.disp;
     }
-    if (c.addr32) ea &= 0xFFFFFFFFull;
+    if (!c.mode64 || c.addr32) ea &= 0xFFFFFFFFull;
     if (m.seg == 1) ea += c.cpu.r.fsbase;
     else if (m.seg == 2) ea += c.cpu.r.gsbase;
+    if (!c.mode64) ea &= 0xFFFFFFFFull;
     return ea;
 }
 

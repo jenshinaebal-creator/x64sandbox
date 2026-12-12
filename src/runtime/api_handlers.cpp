@@ -804,9 +804,25 @@ void register_kernel32_anon(ApiRegistry& r)
          {"dwOptions", ArgKind::Hex}},
         [](Machine& m, const u64* a) -> u64 {
             HandleInfo* src = m.env().getHandle(a[1]);
-            if (!src) { setLastError(m, ERROR_INVALID_HANDLE); return 0; }
+            HandleInfo pseudo;
+            if (!src) {
+                if (a[1] == 0xFFFFFFFFull || a[1] == 0xFFFFFFFEull ||
+                    a[1] == ~0ull || a[1] == ~1ull) {
+                    pseudo.type = (a[1] == 0xFFFFFFFEull || a[1] == ~1ull)
+                                      ? HandleInfo::Thread : HandleInfo::Process;
+                    pseudo.desc = "pseudo handle";
+                    pseudo.signalled = true;
+                    src = &pseudo;
+                } else {
+                    setLastError(m, ERROR_INVALID_HANDLE);
+                    return 0;
+                }
+            }
             u64 nh = m.env().allocHandle(*src);
-            if (a[3]) writeVal<u64>(m, a[3], nh);
+            if (a[3]) {
+                if (m.is64()) m.memory().write<u64>(a[3], nh);
+                else m.memory().write<u32>(a[3], (u32)nh);
+            }
             return 1;
         }, true);
     add("GetFileSize",
@@ -1334,15 +1350,26 @@ void register_kernel32_anon(ApiRegistry& r)
                     break;
                 }
             }
-            m.memory().zero(a[1], 0x30);
-            m.memory().write<u64>(a[1] + 0x00, base);
-            m.memory().write<u64>(a[1] + 0x08, base);
-            m.memory().write<u32>(a[1] + 0x10, m.protectOfGuest(base));
-            m.memory().write<u64>(a[1] + 0x18, size);
-            m.memory().write<u32>(a[1] + 0x20, m.memory().is_mapped(base) ? 0x1000 : 0x10000);
-            m.memory().write<u32>(a[1] + 0x24, m.protectOfGuest(base));
-            m.memory().write<u32>(a[1] + 0x28, m.memory().is_mapped(base) ? 0x20000 : 0);
-            return 0x30;
+            if (m.is64()) {
+                m.memory().zero(a[1], 0x30);
+                m.memory().write<u64>(a[1] + 0x00, base);
+                m.memory().write<u64>(a[1] + 0x08, base);
+                m.memory().write<u32>(a[1] + 0x10, m.protectOfGuest(base));
+                m.memory().write<u64>(a[1] + 0x18, size);
+                m.memory().write<u32>(a[1] + 0x20, m.memory().is_mapped(base) ? 0x1000 : 0x10000);
+                m.memory().write<u32>(a[1] + 0x24, m.protectOfGuest(base));
+                m.memory().write<u32>(a[1] + 0x28, m.memory().is_mapped(base) ? 0x20000 : 0);
+                return 0x30;
+            }
+            m.memory().zero(a[1], 0x1C);
+            m.memory().write<u32>(a[1] + 0x00, (u32)base);
+            m.memory().write<u32>(a[1] + 0x04, (u32)base);
+            m.memory().write<u32>(a[1] + 0x08, m.protectOfGuest(base));
+            m.memory().write<u32>(a[1] + 0x0C, (u32)size);
+            m.memory().write<u32>(a[1] + 0x10, m.memory().is_mapped(base) ? 0x1000 : 0x10000);
+            m.memory().write<u32>(a[1] + 0x14, m.protectOfGuest(base));
+            m.memory().write<u32>(a[1] + 0x18, m.memory().is_mapped(base) ? 0x20000 : 0);
+            return 0x1C;
         });
     add("VirtualQueryEx",
         {{"hProcess", ArgKind::Handle}, {"lpAddress", ArgKind::Pointer},
@@ -1358,15 +1385,26 @@ void register_kernel32_anon(ApiRegistry& r)
                     break;
                 }
             }
-            m.memory().zero(a[2], 0x30);
-            m.memory().write<u64>(a[2] + 0x00, base);
-            m.memory().write<u64>(a[2] + 0x08, base);
-            m.memory().write<u32>(a[2] + 0x10, m.protectOfGuest(base));
-            m.memory().write<u64>(a[2] + 0x18, size);
-            m.memory().write<u32>(a[2] + 0x20, 0x1000);
-            m.memory().write<u32>(a[2] + 0x24, m.protectOfGuest(base));
-            m.memory().write<u32>(a[2] + 0x28, 0x20000);
-            return 0x30;
+            if (m.is64()) {
+                m.memory().zero(a[2], 0x30);
+                m.memory().write<u64>(a[2] + 0x00, base);
+                m.memory().write<u64>(a[2] + 0x08, base);
+                m.memory().write<u32>(a[2] + 0x10, m.protectOfGuest(base));
+                m.memory().write<u64>(a[2] + 0x18, size);
+                m.memory().write<u32>(a[2] + 0x20, 0x1000);
+                m.memory().write<u32>(a[2] + 0x24, m.protectOfGuest(base));
+                m.memory().write<u32>(a[2] + 0x28, 0x20000);
+                return 0x30;
+            }
+            m.memory().zero(a[2], 0x1C);
+            m.memory().write<u32>(a[2] + 0x00, (u32)base);
+            m.memory().write<u32>(a[2] + 0x04, (u32)base);
+            m.memory().write<u32>(a[2] + 0x08, m.protectOfGuest(base));
+            m.memory().write<u32>(a[2] + 0x0C, (u32)size);
+            m.memory().write<u32>(a[2] + 0x10, 0x1000);
+            m.memory().write<u32>(a[2] + 0x14, m.protectOfGuest(base));
+            m.memory().write<u32>(a[2] + 0x18, 0x20000);
+            return 0x1C;
         });
 
     add("CreateFileMappingA",
@@ -1566,7 +1604,10 @@ void register_kernel32_anon(ApiRegistry& r)
                 return 0;
             }
             if (a[2]) m.memory().write(a[2], tmp.data(), n);
-            if (a[4]) writeVal<u64>(m, a[4], n);
+            if (a[4]) {
+                if (m.is64()) writeVal<u64>(m, a[4], n);
+                else writeVal<u32>(m, a[4], (u32)n);
+            }
             return 1;
         }, true);
     add("WriteProcessMemory",
@@ -1584,7 +1625,10 @@ void register_kernel32_anon(ApiRegistry& r)
                 setLastError(m, 299);
                 return 0;
             }
-            if (a[4]) writeVal<u64>(m, a[4], n);
+            if (a[4]) {
+                if (m.is64()) writeVal<u64>(m, a[4], n);
+                else writeVal<u32>(m, a[4], (u32)n);
+            }
             return 1;
         }, true);
 
@@ -1639,34 +1683,62 @@ void register_kernel32_anon(ApiRegistry& r)
         [](Machine& m, const u64* a) -> u64 {
             u64 p = a[0];
             if (!p) return 0;
-            m.memory().zero(p, 0x30);
-            m.memory().write<u16>(p + 0x00, 9); // PROCESSOR_ARCHITECTURE_AMD64
-            m.memory().write<u32>(p + 0x04, 0x1000);
-            m.memory().write<u64>(p + 0x08, 0x10000);
-            m.memory().write<u64>(p + 0x10, 0x00007FFFFFFEFFFFull);
-            m.memory().write<u64>(p + 0x18, 0xFF);
-            m.memory().write<u32>(p + 0x20, m.profile().processorCount);
-            m.memory().write<u32>(p + 0x24, 8664);
-            m.memory().write<u32>(p + 0x28, 0x10000);
-            m.memory().write<u16>(p + 0x2C, 6);
-            m.memory().write<u16>(p + 0x2E, 0x9E00);
+            if (m.is64()) {
+                m.memory().zero(p, 0x30);
+                m.memory().write<u16>(p + 0x00, 9); // PROCESSOR_ARCHITECTURE_AMD64
+                m.memory().write<u32>(p + 0x04, 0x1000);
+                m.memory().write<u64>(p + 0x08, 0x10000);
+                m.memory().write<u64>(p + 0x10, 0x00007FFFFFFEFFFFull);
+                m.memory().write<u64>(p + 0x18, 0xFF);
+                m.memory().write<u32>(p + 0x20, m.profile().processorCount);
+                m.memory().write<u32>(p + 0x24, 8664);
+                m.memory().write<u32>(p + 0x28, 0x10000);
+                m.memory().write<u16>(p + 0x2C, 6);
+                m.memory().write<u16>(p + 0x2E, 0x9E00);
+            } else {
+                m.memory().zero(p, 0x24);
+                m.memory().write<u16>(p + 0x00, 0); // PROCESSOR_ARCHITECTURE_INTEL
+                m.memory().write<u32>(p + 0x04, 0x1000);
+                m.memory().write<u32>(p + 0x08, 0x10000);
+                m.memory().write<u32>(p + 0x0C, 0x7FFEFFFF);
+                m.memory().write<u32>(p + 0x10, 0xFF);
+                m.memory().write<u32>(p + 0x14, m.profile().processorCount);
+                m.memory().write<u32>(p + 0x18, 586);
+                m.memory().write<u32>(p + 0x1C, 0x10000);
+                m.memory().write<u16>(p + 0x20, 6);
+                m.memory().write<u16>(p + 0x22, 0x9E00);
+            }
             return 0;
         });
     add("GetNativeSystemInfo", {{"lpSystemInfo", ArgKind::Pointer}},
         [](Machine& m, const u64* a) -> u64 {
             u64 p = a[0];
             if (!p) return 0;
-            m.memory().zero(p, 0x30);
-            m.memory().write<u16>(p + 0x00, 9);
-            m.memory().write<u32>(p + 0x04, 0x1000);
-            m.memory().write<u64>(p + 0x08, 0x10000);
-            m.memory().write<u64>(p + 0x10, 0x00007FFFFFFEFFFFull);
-            m.memory().write<u64>(p + 0x18, 0xFF);
-            m.memory().write<u32>(p + 0x20, m.profile().processorCount);
-            m.memory().write<u32>(p + 0x24, 8664);
-            m.memory().write<u32>(p + 0x28, 0x10000);
-            m.memory().write<u16>(p + 0x2C, 6);
-            m.memory().write<u16>(p + 0x2E, 0x9E00);
+            if (m.is64()) {
+                m.memory().zero(p, 0x30);
+                m.memory().write<u16>(p + 0x00, 9);
+                m.memory().write<u32>(p + 0x04, 0x1000);
+                m.memory().write<u64>(p + 0x08, 0x10000);
+                m.memory().write<u64>(p + 0x10, 0x00007FFFFFFEFFFFull);
+                m.memory().write<u64>(p + 0x18, 0xFF);
+                m.memory().write<u32>(p + 0x20, m.profile().processorCount);
+                m.memory().write<u32>(p + 0x24, 8664);
+                m.memory().write<u32>(p + 0x28, 0x10000);
+                m.memory().write<u16>(p + 0x2C, 6);
+                m.memory().write<u16>(p + 0x2E, 0x9E00);
+            } else {
+                m.memory().zero(p, 0x24);
+                m.memory().write<u16>(p + 0x00, 9); // native machine is AMD64
+                m.memory().write<u32>(p + 0x04, 0x1000);
+                m.memory().write<u32>(p + 0x08, 0x10000);
+                m.memory().write<u32>(p + 0x0C, 0x7FFEFFFF);
+                m.memory().write<u32>(p + 0x10, 0xFF);
+                m.memory().write<u32>(p + 0x14, m.profile().processorCount);
+                m.memory().write<u32>(p + 0x18, 8664);
+                m.memory().write<u32>(p + 0x1C, 0x10000);
+                m.memory().write<u16>(p + 0x20, 6);
+                m.memory().write<u16>(p + 0x22, 0x9E00);
+            }
             return 0;
         });
     add("GlobalMemoryStatusEx", {{"lpBuffer", ArgKind::Pointer}},
@@ -2181,13 +2253,24 @@ void register_ntdll_anon(ApiRegistry& r)
             u32 needed = 0;
             switch (cls) {
             case 0: { // ProcessBasicInformation
-                needed = 0x30;
-                if (len < needed) { if (a[4]) writeVal<u32>(m, a[4], needed); return STATUS_INFO_LENGTH_MISMATCH; }
-                m.memory().zero(out, needed);
-                writeVal<u64>(m, out + 0x08, m.peb());
-                writeVal<u64>(m, out + 0x18, 1);
-                writeVal<u64>(m, out + 0x20, m.processId());
-                writeVal<u64>(m, out + 0x28, 4);
+                if (m.is64()) {
+                    needed = 0x30;
+                    if (len < needed) { if (a[4]) writeVal<u32>(m, a[4], needed); return STATUS_INFO_LENGTH_MISMATCH; }
+                    m.memory().zero(out, needed);
+                    writeVal<u64>(m, out + 0x08, m.peb());
+                    writeVal<u64>(m, out + 0x18, 1);
+                    writeVal<u64>(m, out + 0x20, m.processId());
+                    writeVal<u64>(m, out + 0x28, 4);
+                } else {
+                    needed = 0x18;
+                    if (len < needed) { if (a[4]) writeVal<u32>(m, a[4], needed); return STATUS_INFO_LENGTH_MISMATCH; }
+                    m.memory().zero(out, needed);
+                    writeVal<u32>(m, out + 0x04, (u32)m.peb());
+                    writeVal<u32>(m, out + 0x08, 1);
+                    writeVal<u32>(m, out + 0x0C, 8);
+                    writeVal<u32>(m, out + 0x10, m.processId());
+                    writeVal<u32>(m, out + 0x14, 4);
+                }
                 break;
             }
             case 7: // ProcessDebugPort
@@ -2227,21 +2310,35 @@ void register_ntdll_anon(ApiRegistry& r)
             u64 out = a[2];
             u32 len = (u32)a[3];
             if (cls == 0) {
-                if (len < 0x30) return STATUS_INFO_LENGTH_MISMATCH;
-                m.memory().zero(out, 0x30);
-                writeVal<u64>(m, out + 0x08, m.teb());
-                writeVal<u32>(m, out + 0x10, m.processId());
-                writeVal<u32>(m, out + 0x14, m.currentThreadId());
-                writeVal<u64>(m, out + 0x20, 0xFFF);
-                writeVal<u32>(m, out + 0x28, 8);
-                writeVal<u32>(m, out + 0x2C, 8);
+                if (m.is64()) {
+                    if (len < 0x30) return STATUS_INFO_LENGTH_MISMATCH;
+                    m.memory().zero(out, 0x30);
+                    writeVal<u64>(m, out + 0x08, m.teb());
+                    writeVal<u32>(m, out + 0x10, m.processId());
+                    writeVal<u32>(m, out + 0x14, m.currentThreadId());
+                    writeVal<u64>(m, out + 0x20, 0xFFF);
+                    writeVal<u32>(m, out + 0x28, 8);
+                    writeVal<u32>(m, out + 0x2C, 8);
+                } else {
+                    if (len < 0x1C) return STATUS_INFO_LENGTH_MISMATCH;
+                    m.memory().zero(out, 0x1C);
+                    writeVal<u32>(m, out + 0x04, (u32)m.teb());
+                    writeVal<u32>(m, out + 0x08, m.processId());
+                    writeVal<u32>(m, out + 0x0C, m.currentThreadId());
+                    writeVal<u32>(m, out + 0x10, 0xFFF);
+                    writeVal<u32>(m, out + 0x14, 8);
+                    writeVal<u32>(m, out + 0x18, 8);
+                }
             } else if (cls == 9) {
-                if (len < 8) return STATUS_INFO_LENGTH_MISMATCH;
-                writeVal<u64>(m, out, m.cpu().r.rip);
+                const u32 need = m.is64() ? 8u : 4u;
+                if (len < need) return STATUS_INFO_LENGTH_MISMATCH;
+                if (m.is64()) writeVal<u64>(m, out, m.cpu().r.rip);
+                else writeVal<u32>(m, out, (u32)m.cpu().r.rip);
             } else {
                 if (len >= 4) writeVal<u32>(m, out, 0);
             }
-            if (a[4]) writeVal<u32>(m, a[4], len >= 0x30 ? 0x30 : 4);
+            if (a[4]) writeVal<u32>(m, a[4], len >= (m.is64() ? 0x30u : 0x1Cu)
+                                                 ? (m.is64() ? 0x30u : 0x1Cu) : 4u);
             return STATUS_SUCCESS;
         });
     add("NtSetInformationThread",
@@ -2254,8 +2351,16 @@ void register_ntdll_anon(ApiRegistry& r)
          {"AllocationType", ArgKind::Hex}, {"Protect", ArgKind::Hex}},
         [](Machine& m, const u64* a) -> u64 {
             u64 desired = 0, size = 0;
-            if (a[1]) m.memory().read(a[1], desired);
-            if (a[3]) m.memory().read(a[3], size);
+            if (m.is64()) {
+                if (a[1]) m.memory().read(a[1], desired);
+                if (a[3]) m.memory().read(a[3], size);
+            } else {
+                u32 d32 = 0, s32 = 0;
+                if (a[1]) m.memory().read(a[1], d32);
+                if (a[3]) m.memory().read(a[3], s32);
+                desired = d32;
+                size = s32;
+            }
             if (!size) return STATUS_INVALID_PARAMETER;
             if (size > 0x40000000ull) return STATUS_INVALID_PARAMETER;
             u64 addr = desired ? m.allocGuestAt(desired, size, false)
@@ -2263,8 +2368,13 @@ void register_ntdll_anon(ApiRegistry& r)
             if (!addr) return 0xC0000017; // STATUS_NO_MEMORY
             m.protectGuest(addr, size, (u32)a[5]);
             m.memory().zero(addr, (size_t)size);
-            if (a[1]) writeVal<u64>(m, a[1], addr);
-            if (a[3]) writeVal<u64>(m, a[3], (size + 0xFFF) & ~0xFFFull);
+            if (m.is64()) {
+                if (a[1]) writeVal<u64>(m, a[1], addr);
+                if (a[3]) writeVal<u64>(m, a[3], (size + 0xFFF) & ~0xFFFull);
+            } else {
+                if (a[1]) writeVal<u32>(m, a[1], (u32)addr);
+                if (a[3]) writeVal<u32>(m, a[3], (u32)((size + 0xFFF) & ~0xFFFull));
+            }
             return STATUS_SUCCESS;
         });
     add("NtFreeVirtualMemory",
@@ -2272,7 +2382,10 @@ void register_ntdll_anon(ApiRegistry& r)
          {"RegionSize", ArgKind::Pointer}, {"FreeType", ArgKind::Hex}},
         [](Machine& m, const u64* a) -> u64 {
             u64 base = 0;
-            if (a[1]) m.memory().read(a[1], base);
+            if (a[1]) {
+                if (m.is64()) m.memory().read(a[1], base);
+                else { u32 v = 0; m.memory().read(a[1], v); base = v; }
+            }
             if (a[3] & 0x8000) m.freeGuest(base);
             return STATUS_SUCCESS;
         });
@@ -2282,8 +2395,16 @@ void register_ntdll_anon(ApiRegistry& r)
          {"OldProtect", ArgKind::Pointer}},
         [](Machine& m, const u64* a) -> u64 {
             u64 base = 0, size = 0;
-            if (a[1]) m.memory().read(a[1], base);
-            if (a[2]) m.memory().read(a[2], size);
+            if (m.is64()) {
+                if (a[1]) m.memory().read(a[1], base);
+                if (a[2]) m.memory().read(a[2], size);
+            } else {
+                u32 b32 = 0, s32 = 0;
+                if (a[1]) m.memory().read(a[1], b32);
+                if (a[2]) m.memory().read(a[2], s32);
+                base = b32;
+                size = s32;
+            }
             if (a[4]) writeVal<u32>(m, a[4], m.protectOfGuest(base));
             m.protectGuest(base, size, (u32)a[3]);
             return STATUS_SUCCESS;
@@ -2297,7 +2418,10 @@ void register_ntdll_anon(ApiRegistry& r)
             std::vector<u8> tmp(n);
             if (n && !m.memory().read(a[2], tmp.data(), n)) return STATUS_ACCESS_DENIED;
             if (n && !m.memory().write(a[1], tmp.data(), n)) return STATUS_ACCESS_DENIED;
-            if (a[4]) writeVal<u64>(m, a[4], n);
+            if (a[4]) {
+                if (m.is64()) writeVal<u64>(m, a[4], n);
+                else writeVal<u32>(m, a[4], (u32)n);
+            }
             return STATUS_SUCCESS;
         });
     add("NtReadVirtualMemory",
@@ -2309,7 +2433,10 @@ void register_ntdll_anon(ApiRegistry& r)
             std::vector<u8> tmp(n);
             if (n && !m.memory().read(a[1], tmp.data(), n)) return STATUS_ACCESS_DENIED;
             if (n && !m.memory().write(a[2], tmp.data(), n)) return STATUS_ACCESS_DENIED;
-            if (a[4]) writeVal<u64>(m, a[4], n);
+            if (a[4]) {
+                if (m.is64()) writeVal<u64>(m, a[4], n);
+                else writeVal<u32>(m, a[4], (u32)n);
+            }
             return STATUS_SUCCESS;
         });
     add("NtQueryVirtualMemory",

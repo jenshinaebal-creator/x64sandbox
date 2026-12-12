@@ -77,6 +77,7 @@ public:
     bool dump_flat(const std::string& binPath, std::string* err = nullptr) const;
 
     u64 bytes_allocated() const { return pageCount_ * PAGE_SIZE; }
+    void set_alloc_hint(u64 hint) { allocHint_ = hint; }
     void reset() { pages_.clear(); pageCount_ = 0; allocHint_ = 0x0000000100000000ull; }
 
 private:

@@ -24,6 +24,7 @@ constexpr u64 MAIN_STACK_SIZE = 0x00100000ull;
 // sample may address positive RBP offsets that live above its own frame.
 constexpr u64 ENTRY_STACK_HEADROOM = 0x1000ull;
 constexpr u64 SENTINEL_BASE = 0x00007FFBFFF00000ull;
+constexpr u64 SENTINEL_BASE32 = 0x000000007FFD0000ull;
 
 std::string pathBasename(const std::string& p)
 {
@@ -140,6 +141,11 @@ bool Machine::load(const std::string& path, std::string& err)
     tebArenaNext_ = TEB_ARENA;
 
     if (!PeLoader::parseFile(path, image_, err)) return false;
+    is64_ = image_.is64;
+    cpu_.setMode64(is64_);
+    moduleBaseNext_ = is64_ ? 0x00007FFB00000000ull : 0x0000000070000000ull;
+    mem_.set_alloc_hint(is64_ ? 0x0000000100000000ull : 0x0000000001000000ull);
+    sentinelBase_ = is64_ ? SENTINEL_BASE : SENTINEL_BASE32;
     samplePath_ = path;
     sampleWindowsPath_ = "C:\\Users\\" + profile_.userName + "\\Desktop\\" + pathBasename(path);
     commandLine_ = "\"" + sampleWindowsPath_ + "\"";
@@ -246,20 +252,20 @@ void Machine::setupFakeModules()
     FakeModule sandbox;
     sandbox.name = "sandbox";
     sandbox.fullPath = "";
-    sandbox.base = SENTINEL_BASE;
+    sandbox.base = sentinelBase_;
     sandbox.size = 0x1000;
     sandbox.systemModule = true;
     modules_.push_back(std::move(sandbox));
     moduleIndex_["sandbox"] = modules_.size() - 1;
 
     auto sentinel = [&](u64 off, const char* tag) {
-        u64 addr = SENTINEL_BASE + off;
+        u64 addr = sentinelBase_ + off;
         stubKeys_[addr] = std::string("sandbox!") + tag;
     };
-    threadSentinel_ = SENTINEL_BASE + 0x100;
-    processSentinel_ = SENTINEL_BASE + 0x200;
-    tlsSentinel_ = SENTINEL_BASE + 0x300;
-    guestCallSentinel_ = SENTINEL_BASE + 0x400;
+    threadSentinel_ = sentinelBase_ + 0x100;
+    processSentinel_ = sentinelBase_ + 0x200;
+    tlsSentinel_ = sentinelBase_ + 0x300;
+    guestCallSentinel_ = sentinelBase_ + 0x400;
     sentinel(0x100, "__thread_exit");
     sentinel(0x200, "__process_exit");
     sentinel(0x300, "__tls_next");
@@ -332,7 +338,7 @@ u64 Machine::addStub(FakeModule& mod, const std::string& funcName, u16 ordinal)
     if (addr + 0x20 >= mod.base + mod.size) return 0;
 
     u8 stub[16] = {};
-    if (mod.name == "ntdll.dll" && starts_with(key, "Nt")) {
+    if (is64_ && mod.name == "ntdll.dll" && starts_with(key, "Nt")) {
         u32 ssn = syscall_number(key);
         stub[0] = 0x4C; stub[1] = 0x8B; stub[2] = 0xD1; // mov r10, rcx
         stub[3] = 0xB8;                                  // mov eax, ssn
@@ -419,6 +425,14 @@ u64 Machine::getProcAddress(u64 moduleBase, const std::string& funcName)
 
     auto f = mod->funcs.find(funcName);
     if (f != mod->funcs.end()) return f->second;
+    if (!funcName.empty() && funcName[0] == '#') {
+        const u16 ordinal = (u16)std::strtoul(funcName.c_str() + 1, nullptr, 10);
+        const std::string mapped = ordinalImportName(mod->name, ordinal);
+        if (!mapped.empty()) {
+            auto g = mod->funcs.find(mapped);
+            if (g != mod->funcs.end()) return g->second;
+        }
+    }
     // Resolve case-insensitively when requested.
     for (auto& kv : mod->funcs)
         if (lower_ascii(kv.first) == lower_ascii(funcName)) return kv.second;
@@ -482,18 +496,36 @@ u64 Machine::bumpArenaAlloc(u64 size, u64 align)
     return va;
 }
 
+void Machine::writeGuestPtr(u64 addr, u64 value)
+{
+    if (is64_) mem_.write<u64>(addr, value);
+    else mem_.write<u32>(addr, (u32)value);
+}
+
+u64 Machine::readGuestPtr(u64 addr) const
+{
+    u64 v = 0;
+    if (is64_) mem_.read(addr, v);
+    else {
+        u32 v32 = 0;
+        mem_.read(addr, v32);
+        v = v32;
+    }
+    return v;
+}
+
 u64 Machine::buildUnicodeString(const std::string& utf8)
 {
     std::wstring w = utf8_to_utf16(utf8);
     u64 buf = bumpArenaAlloc((w.size() + 1) * 2, 2);
-    u64 rec = bumpArenaAlloc(16, 16);
+    u64 rec = bumpArenaAlloc(is64_ ? 16 : 8, 4);
     if (!buf || !rec) return 0;
     if (!w.empty()) write_utf16_units(mem_, buf, w, w.size());
     mem_.write<u16>(buf + w.size() * 2, 0);
     mem_.write<u16>(rec, (u16)(w.size() * 2));
     mem_.write<u16>(rec + 2, (u16)((w.size() + 1) * 2));
-    mem_.write<u32>(rec + 4, 0);
-    mem_.write<u64>(rec + 8, buf);
+    if (is64_) mem_.write<u32>(rec + 4, 0);
+    writeGuestPtr(rec + (is64_ ? 8 : 4), buf);
     return rec;
 }
 
@@ -506,8 +538,8 @@ void Machine::writeUnicodeString(u64 recordVa, const std::string& utf8)
     mem_.write<u16>(buf + w.size() * 2, 0);
     mem_.write<u16>(recordVa, (u16)(w.size() * 2));
     mem_.write<u16>(recordVa + 2, (u16)((w.size() + 1) * 2));
-    mem_.write<u32>(recordVa + 4, 0);
-    mem_.write<u64>(recordVa + 8, buf);
+    if (is64_) mem_.write<u32>(recordVa + 4, 0);
+    writeGuestPtr(recordVa + (is64_ ? 8 : 4), buf);
 }
 
 void Machine::writeUnicodeStringInline(u64 fieldVa, const std::string& utf8)
@@ -519,29 +551,39 @@ void Machine::writeUnicodeStringInline(u64 fieldVa, const std::string& utf8)
     mem_.write<u16>(buf + w.size() * 2, 0);
     mem_.write<u16>(fieldVa, (u16)(w.size() * 2));
     mem_.write<u16>(fieldVa + 2, (u16)((w.size() + 1) * 2));
-    mem_.write<u32>(fieldVa + 4, 0);
-    mem_.write<u64>(fieldVa + 8, buf);
+    if (is64_) mem_.write<u32>(fieldVa + 4, 0);
+    writeGuestPtr(fieldVa + (is64_ ? 8 : 4), buf);
 }
 
 void Machine::buildLdrData()
 {
     ldr_ = PEB_ARENA + 0x1000;
-    mem_.write<u32>(ldr_, 0x100);
-    mem_.write<u8>(ldr_ + 4, 0);
-    mem_.write<u64>(ldr_ + 0x10, ldr_ + 0x10);
-    mem_.write<u64>(ldr_ + 0x18, ldr_ + 0x10);
-    mem_.write<u64>(ldr_ + 0x20, ldr_ + 0x20);
-    mem_.write<u64>(ldr_ + 0x28, ldr_ + 0x20);
-    mem_.write<u64>(ldr_ + 0x30, ldr_ + 0x30);
-    mem_.write<u64>(ldr_ + 0x38, ldr_ + 0x30);
+    const int ps = is64_ ? 8 : 4;
+    if (is64_) {
+        mem_.write<u32>(ldr_, 0x100);
+        mem_.write<u8>(ldr_ + 4, 0);
+        const u64 headOffs[3] = {0x10, 0x20, 0x30};
+        for (u64 h : headOffs) {
+            mem_.write<u64>(ldr_ + h, ldr_ + h);
+            mem_.write<u64>(ldr_ + h + 8, ldr_ + h);
+        }
+    } else {
+        mem_.write<u32>(ldr_, 0x30);
+        mem_.write<u8>(ldr_ + 4, 0);
+        const u64 headOffs[3] = {0x0C, 0x14, 0x1C};
+        for (u64 h : headOffs) {
+            mem_.write<u32>(ldr_ + h, (u32)(ldr_ + h));
+            mem_.write<u32>(ldr_ + h + 4, (u32)(ldr_ + h));
+        }
+    }
 
-    auto insertTail = [&](u64 head, int linkOffset, u64 entry) {
-        u64 tail = 0;
-        mem_.read(ldr_ + head + 8, tail);
-        mem_.write<u64>(entry + linkOffset, ldr_ + head);
-        mem_.write<u64>(entry + linkOffset + 8, tail);
-        mem_.write<u64>(tail, entry + linkOffset);
-        mem_.write<u64>(ldr_ + head + 8, entry + linkOffset);
+    auto insertTail = [&](u64 headOffset, int linkOffset, u64 entry) {
+        const u64 head = ldr_ + headOffset;
+        const u64 tail = readGuestPtr(head + ps);
+        writeGuestPtr(entry + linkOffset, head);
+        writeGuestPtr(entry + linkOffset + ps, tail);
+        writeGuestPtr(tail, entry + linkOffset);
+        writeGuestPtr(head + ps, entry + linkOffset);
     };
 
     std::vector<FakeModule*> ordered;
@@ -562,35 +604,58 @@ void Machine::buildLdrData()
     }
 
     for (FakeModule* m : ordered) {
-        u64 entry = bumpArenaAlloc(0x100, 16);
+        u64 entry = bumpArenaAlloc(is64_ ? 0x100 : 0x80, 16);
         if (!entry) break;
         std::string baseName = m->name;
         std::string fullPath = m->fullPath.empty()
                                    ? ("C:\\Windows\\System32\\" + baseName)
                                    : m->fullPath;
         if (m->base == imageBase_) fullPath = sampleWindowsPath_;
-        // LDR_DATA_TABLE_ENTRY embeds UNICODE_STRING by value at +0x48 and
-        // +0x58. Storing a pointer here makes Length/MaxLength read the pointer
-        // bits and leaves Buffer zero.
-        writeUnicodeStringInline(entry + 0x48, fullPath);
-        writeUnicodeStringInline(entry + 0x58, baseName);
 
-        mem_.write<u64>(entry + 0x00, entry + 0x00);
-        mem_.write<u64>(entry + 0x08, entry + 0x00);
-        mem_.write<u64>(entry + 0x10, entry + 0x10);
-        mem_.write<u64>(entry + 0x18, entry + 0x10);
-        mem_.write<u64>(entry + 0x20, entry + 0x20);
-        mem_.write<u64>(entry + 0x28, entry + 0x20);
-        mem_.write<u64>(entry + 0x30, m->base);
-        mem_.write<u64>(entry + 0x38, m->entryPoint ? m->entryPoint : (m->base + 0x1000));
-        mem_.write<u32>(entry + 0x40, (u32)m->size);
-        mem_.write<u32>(entry + 0x68, 0x00005002);
-        mem_.write<u16>(entry + 0x6C, 0xFFFF);
-        mem_.write<u32>(entry + 0x80, image_.timestamp);
+        if (is64_) {
+            // LDR_DATA_TABLE_ENTRY embeds UNICODE_STRING by value at +0x48 and
+            // +0x58. Storing a pointer here makes Length/MaxLength read the pointer
+            // bits and leaves Buffer zero.
+            writeUnicodeStringInline(entry + 0x48, fullPath);
+            writeUnicodeStringInline(entry + 0x58, baseName);
 
-        insertTail(0x10, 0x00, entry);
-        insertTail(0x20, 0x10, entry);
-        insertTail(0x30, 0x20, entry);
+            mem_.write<u64>(entry + 0x00, entry + 0x00);
+            mem_.write<u64>(entry + 0x08, entry + 0x00);
+            mem_.write<u64>(entry + 0x10, entry + 0x10);
+            mem_.write<u64>(entry + 0x18, entry + 0x10);
+            mem_.write<u64>(entry + 0x20, entry + 0x20);
+            mem_.write<u64>(entry + 0x28, entry + 0x20);
+            mem_.write<u64>(entry + 0x30, m->base);
+            mem_.write<u64>(entry + 0x38, m->entryPoint ? m->entryPoint : (m->base + 0x1000));
+            mem_.write<u32>(entry + 0x40, (u32)m->size);
+            mem_.write<u32>(entry + 0x68, 0x00005002);
+            mem_.write<u16>(entry + 0x6C, 0xFFFF);
+            mem_.write<u32>(entry + 0x80, image_.timestamp);
+
+            insertTail(0x10, 0x00, entry);
+            insertTail(0x20, 0x10, entry);
+            insertTail(0x30, 0x20, entry);
+        } else {
+            writeUnicodeStringInline(entry + 0x24, fullPath);
+            writeUnicodeStringInline(entry + 0x2C, baseName);
+
+            mem_.write<u32>(entry + 0x00, (u32)entry);
+            mem_.write<u32>(entry + 0x04, (u32)entry);
+            mem_.write<u32>(entry + 0x08, (u32)(entry + 0x08));
+            mem_.write<u32>(entry + 0x0C, (u32)(entry + 0x08));
+            mem_.write<u32>(entry + 0x10, (u32)(entry + 0x10));
+            mem_.write<u32>(entry + 0x14, (u32)(entry + 0x10));
+            mem_.write<u32>(entry + 0x18, (u32)m->base);
+            mem_.write<u32>(entry + 0x1C, (u32)(m->entryPoint ? m->entryPoint : (m->base + 0x1000)));
+            mem_.write<u32>(entry + 0x20, (u32)m->size);
+            mem_.write<u32>(entry + 0x34, 0x00005002);
+            mem_.write<u16>(entry + 0x38, 0xFFFF);
+            mem_.write<u32>(entry + 0x44, image_.timestamp);
+
+            insertTail(0x0C, 0x00, entry);
+            insertTail(0x14, 0x08, entry);
+            insertTail(0x1C, 0x10, entry);
+        }
     }
 }
 
@@ -608,19 +673,22 @@ void Machine::buildModuleHeaders(FakeModule& mod)
     mem_.write<u16>(base + 0x00, 0x5A4D);
     mem_.write<u32>(base + 0x3C, 0x80);
     mem_.write<u32>(base + 0x80, 0x00004550);
-    mem_.write<u16>(base + 0x84, 0x8664);       // machine
+    mem_.write<u16>(base + 0x84, is64_ ? 0x8664 : 0x014C); // machine
     mem_.write<u16>(base + 0x86, 1);            // sections
     mem_.write<u32>(base + 0x88, 0x5F000000);   // timestamp
-    mem_.write<u16>(base + 0x94, 0x00F0);       // SizeOfOptionalHeader
-    mem_.write<u16>(base + 0x96, 0x2022);       // DLL | executable | large addr
+    mem_.write<u16>(base + 0x94, is64_ ? 0x00F0 : 0x00E0); // SizeOfOptionalHeader
+    mem_.write<u16>(base + 0x96, is64_ ? 0x2022 : 0x2102);
 
-    u32 opt = 0x98;
-    mem_.write<u16>(base + opt + 0x00, 0x20B);  // PE32+
+    const u32 opt = 0x98;
+    const u32 optSize = is64_ ? 0x00F0 : 0x00E0;
+    const u32 dirBase = is64_ ? 0x0070 : 0x0060;
+    mem_.write<u16>(base + opt + 0x00, is64_ ? 0x20B : 0x10B);
     mem_.write<u8>(base + opt + 0x02, 14);
     mem_.write<u8>(base + opt + 0x03, 0);
     mem_.write<u32>(base + opt + 0x10, 0x1000); // entry
     mem_.write<u32>(base + opt + 0x14, 0x1000); // base of code
-    mem_.write<u64>(base + opt + 0x18, base);   // image base
+    if (is64_) mem_.write<u64>(base + opt + 0x18, base);
+    else mem_.write<u32>(base + opt + 0x1C, (u32)base);
     mem_.write<u32>(base + opt + 0x20, 0x1000); // section align
     mem_.write<u32>(base + opt + 0x24, 0x200);  // file align
     mem_.write<u16>(base + opt + 0x28, 10);     // OS major
@@ -633,14 +701,22 @@ void Machine::buildModuleHeaders(FakeModule& mod)
     mem_.write<u32>(base + opt + 0x3C, 0x400);  // SizeOfHeaders
     mem_.write<u16>(base + opt + 0x44, 2);      // GUI
     mem_.write<u16>(base + opt + 0x46, 0x8160); // dll characteristics
-    mem_.write<u64>(base + opt + 0x48, 0x100000);
-    mem_.write<u64>(base + opt + 0x50, 0x1000);
-    mem_.write<u64>(base + opt + 0x58, 0x100000);
-    mem_.write<u64>(base + opt + 0x60, 0x1000);
-    mem_.write<u32>(base + opt + 0x6C, 16);     // NumberOfRvaAndSizes
+    if (is64_) {
+        mem_.write<u64>(base + opt + 0x48, 0x100000);
+        mem_.write<u64>(base + opt + 0x50, 0x1000);
+        mem_.write<u64>(base + opt + 0x58, 0x100000);
+        mem_.write<u64>(base + opt + 0x60, 0x1000);
+        mem_.write<u32>(base + opt + 0x6C, 16); // NumberOfRvaAndSizes
+    } else {
+        mem_.write<u32>(base + opt + 0x48, 0x100000);
+        mem_.write<u32>(base + opt + 0x4C, 0x1000);
+        mem_.write<u32>(base + opt + 0x50, 0x100000);
+        mem_.write<u32>(base + opt + 0x54, 0x1000);
+        mem_.write<u32>(base + opt + 0x5C, 16); // NumberOfRvaAndSizes
+    }
 
     // Section table: one executable .text covering the module.
-    u32 sec = 0x98 + 0xF0;
+    u32 sec = opt + optSize;
     const char name[8] = {'.', 't', 'e', 'x', 't', 0, 0, 0};
     mem_.write(base + sec, name, 8);
     mem_.write<u32>(base + sec + 0x08, 0xFF000);
@@ -685,8 +761,8 @@ void Machine::buildModuleHeaders(FakeModule& mod)
         pos += (u32)f.first.size() + 1;
     }
     u32 dirSize = pos - exportRva;
-    mem_.write<u32>(base + opt + 0x70, exportRva); // data dir[0] RVA
-    mem_.write<u32>(base + opt + 0x74, dirSize);
+    mem_.write<u32>(base + opt + dirBase, exportRva); // data dir[0] RVA
+    mem_.write<u32>(base + opt + dirBase + 4, dirSize);
 }
 
 bool Machine::setupProcess()
@@ -715,23 +791,43 @@ bool Machine::setupProcess()
     }
 
     mem_.write<u8>(peb_ + 0x02, 0);       // BeingDebugged
-    mem_.write<u64>(peb_ + 0x10, imageBase_);
-    mem_.write<u64>(peb_ + 0x18, ldr_);
-    mem_.write<u64>(peb_ + 0x20, processParams_);
-    mem_.write<u64>(peb_ + 0x30, processHeap_);
-    mem_.write<u32>(peb_ + 0xBC, 0);      // NtGlobalFlag
-    mem_.write<u32>(peb_ + 0x118, 10);    // OSMajorVersion
-    mem_.write<u32>(peb_ + 0x11C, 0);     // OSMinorVersion
-    mem_.write<u32>(peb_ + 0x120, 19045); // OSBuildNumber
-    mem_.write<u32>(peb_ + 0x124, 2);     // OSPlatformId
-    mem_.write<u32>(peb_ + 0x128, 2);     // ImageSubsystem (GUI)
-    mem_.write<u32>(peb_ + 0x12C, 6);
-    mem_.write<u32>(peb_ + 0x130, 1);
-    mem_.write<u32>(peb_ + 0xE8, 1);      // NumberOfHeaps
-    mem_.write<u32>(peb_ + 0xF0, 16);     // MaximumNumberOfHeaps
-    mem_.write<u64>(peb_ + 0xF8, peb_ + 0x600);
-    mem_.write<u64>(peb_ + 0x600, heapHeader_);
-    mem_.write<u32>(peb_ + 0x2C0, 1);     // SessionId
+    if (is64_) {
+        mem_.write<u64>(peb_ + 0x10, imageBase_);
+        mem_.write<u64>(peb_ + 0x18, ldr_);
+        mem_.write<u64>(peb_ + 0x20, processParams_);
+        mem_.write<u64>(peb_ + 0x30, processHeap_);
+        mem_.write<u32>(peb_ + 0xBC, 0);      // NtGlobalFlag
+        mem_.write<u32>(peb_ + 0x118, 10);    // OSMajorVersion
+        mem_.write<u32>(peb_ + 0x11C, 0);     // OSMinorVersion
+        mem_.write<u32>(peb_ + 0x120, 19045); // OSBuildNumber
+        mem_.write<u32>(peb_ + 0x124, 2);     // OSPlatformId
+        mem_.write<u32>(peb_ + 0x128, image_.subsystem);
+        mem_.write<u32>(peb_ + 0x12C, 6);
+        mem_.write<u32>(peb_ + 0x130, 1);
+        mem_.write<u32>(peb_ + 0xE8, 1);      // NumberOfHeaps
+        mem_.write<u32>(peb_ + 0xF0, 16);     // MaximumNumberOfHeaps
+        mem_.write<u64>(peb_ + 0xF8, peb_ + 0x600);
+        mem_.write<u64>(peb_ + 0x600, heapHeader_);
+        mem_.write<u32>(peb_ + 0x2C0, 1);     // SessionId
+    } else {
+        mem_.write<u32>(peb_ + 0x08, (u32)imageBase_);
+        mem_.write<u32>(peb_ + 0x0C, (u32)ldr_);
+        mem_.write<u32>(peb_ + 0x10, (u32)processParams_);
+        mem_.write<u32>(peb_ + 0x18, (u32)processHeap_);
+        mem_.write<u32>(peb_ + 0x68, 0);      // NtGlobalFlag
+        mem_.write<u32>(peb_ + 0x88, 1);      // NumberOfHeaps
+        mem_.write<u32>(peb_ + 0x8C, 16);     // MaximumNumberOfHeaps
+        mem_.write<u32>(peb_ + 0x90, (u32)(peb_ + 0x600));
+        mem_.write<u32>(peb_ + 0xA4, 10);     // OSMajorVersion
+        mem_.write<u32>(peb_ + 0xA8, 0);      // OSMinorVersion
+        mem_.write<u32>(peb_ + 0xAC, 19045);  // OSBuildNumber
+        mem_.write<u32>(peb_ + 0xB0, 2);      // OSPlatformId
+        mem_.write<u32>(peb_ + 0xB4, image_.subsystem);
+        mem_.write<u32>(peb_ + 0xB8, 6);
+        mem_.write<u32>(peb_ + 0xBC, 1);
+        mem_.write<u32>(peb_ + 0x600, (u32)heapHeader_);
+        mem_.write<u32>(peb_ + 0x1D4, 1);     // SessionId
+    }
 
     buildLdrData();
 
@@ -739,18 +835,35 @@ bool Machine::setupProcess()
     mem_.write<u32>(processParams_ + 0x00, 0x1000);
     mem_.write<u32>(processParams_ + 0x04, 0x1000);
     mem_.write<u32>(processParams_ + 0x08, 0);
-    mem_.write<u64>(processParams_ + 0x10, 0);
-    mem_.write<u64>(processParams_ + 0x20, 0);
-    mem_.write<u64>(processParams_ + 0x28, 0);
-    mem_.write<u64>(processParams_ + 0x30, 0);
-    writeUnicodeString(processParams_ + 0x38, env_.currentDir());
-    mem_.write<u64>(processParams_ + 0x48, 0);
-    writeUnicodeString(processParams_ + 0x50, "C:\\Windows\\system32");
-    writeUnicodeString(processParams_ + 0x60, sampleWindowsPath_);
-    writeUnicodeString(processParams_ + 0x70, commandLine_);
-    writeUnicodeString(processParams_ + 0xB0, pathBasename(sampleWindowsPath_));
-    writeUnicodeString(processParams_ + 0xC0, "Winsta0\\Default");
-    writeUnicodeString(processParams_ + 0xD0, "WinSta0\\Default");
+    mem_.write<u32>(processParams_ + 0x0C, 0);
+    if (is64_) {
+        mem_.write<u64>(processParams_ + 0x10, 0);
+        mem_.write<u64>(processParams_ + 0x20, 0);
+        mem_.write<u64>(processParams_ + 0x28, 0);
+        mem_.write<u64>(processParams_ + 0x30, 0);
+        writeUnicodeString(processParams_ + 0x38, env_.currentDir());
+        mem_.write<u64>(processParams_ + 0x48, 0);
+        writeUnicodeString(processParams_ + 0x50, "C:\\Windows\\system32");
+        writeUnicodeString(processParams_ + 0x60, sampleWindowsPath_);
+        writeUnicodeString(processParams_ + 0x70, commandLine_);
+        writeUnicodeString(processParams_ + 0xB0, pathBasename(sampleWindowsPath_));
+        writeUnicodeString(processParams_ + 0xC0, "Winsta0\\Default");
+        writeUnicodeString(processParams_ + 0xD0, "WinSta0\\Default");
+    } else {
+        mem_.write<u32>(processParams_ + 0x10, 0);
+        mem_.write<u32>(processParams_ + 0x14, 0);
+        mem_.write<u32>(processParams_ + 0x18, 0);
+        mem_.write<u32>(processParams_ + 0x1C, 0);
+        mem_.write<u32>(processParams_ + 0x20, 0);
+        writeUnicodeString(processParams_ + 0x24, env_.currentDir());
+        mem_.write<u32>(processParams_ + 0x2C, 0);
+        writeUnicodeString(processParams_ + 0x30, "C:\\Windows\\system32");
+        writeUnicodeString(processParams_ + 0x38, sampleWindowsPath_);
+        writeUnicodeString(processParams_ + 0x40, commandLine_);
+        writeUnicodeString(processParams_ + 0x70, pathBasename(sampleWindowsPath_));
+        writeUnicodeString(processParams_ + 0x78, "Winsta0\\Default");
+        writeUnicodeString(processParams_ + 0x80, "WinSta0\\Default");
+    }
 
     std::wstring envBlock;
     auto addEnv = [&](const std::string& k, const std::string& v) {
@@ -777,7 +890,7 @@ bool Machine::setupProcess()
     addEnv("PATH", "C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\Wbem;"
                    "C:\\Windows\\System32\\WindowsPowerShell\\v1.0");
     addEnv("OS", "Windows_NT");
-    addEnv("PROCESSOR_ARCHITECTURE", "AMD64");
+    addEnv("PROCESSOR_ARCHITECTURE", is64_ ? "AMD64" : "x86");
     addEnv("NUMBER_OF_PROCESSORS", std::to_string(profile_.processorCount));
     addEnv("SESSIONNAME", "Console");
     envBlock.push_back(L'\0');
@@ -785,7 +898,7 @@ bool Machine::setupProcess()
     if (envVa) {
         mem_.write(envVa, envBlock.data(), envBlock.size() * 2);
         mem_.write<u16>(envVa + envBlock.size() * 2, 0);
-        mem_.write<u64>(processParams_ + 0x80, envVa);
+        writeGuestPtr(processParams_ + (is64_ ? 0x80 : 0x48), envVa);
     }
     return true;
 }
@@ -802,20 +915,35 @@ u64 Machine::createTeb(u32 tid, u64 stackLow, u64 stackHigh)
 
 void Machine::buildTeb(u64 teb, u32 tid, u64 stackLow, u64 stackHigh)
 {
-    mem_.write<u64>(teb + 0x00, 0xFFFFFFFFFFFFFFFFull); // ExceptionList
-    mem_.write<u64>(teb + 0x08, stackHigh);
-    mem_.write<u64>(teb + 0x10, stackLow);
-    mem_.write<u64>(teb + 0x18, 0);
-    mem_.write<u64>(teb + 0x20, 0);
-    mem_.write<u64>(teb + 0x28, 0);
-    mem_.write<u64>(teb + 0x30, teb);
-    mem_.write<u32>(teb + 0x40, processId_);
-    mem_.write<u32>(teb + 0x44, tid);
-    mem_.write<u64>(teb + 0x58, 0);
-    mem_.write<u64>(teb + 0x60, peb_);
-    mem_.write<u32>(teb + 0x68, 0);
-    // TLS slots start at 0x1480 on x64 TEBs.
-    for (int i = 0; i < 64; i++) mem_.write<u64>(teb + 0x1480 + i * 8ull, 0);
+    if (is64_) {
+        mem_.write<u64>(teb + 0x00, 0xFFFFFFFFFFFFFFFFull); // ExceptionList
+        mem_.write<u64>(teb + 0x08, stackHigh);
+        mem_.write<u64>(teb + 0x10, stackLow);
+        mem_.write<u64>(teb + 0x18, 0);
+        mem_.write<u64>(teb + 0x20, 0);
+        mem_.write<u64>(teb + 0x28, 0);
+        mem_.write<u64>(teb + 0x30, teb);
+        mem_.write<u32>(teb + 0x40, processId_);
+        mem_.write<u32>(teb + 0x44, tid);
+        mem_.write<u64>(teb + 0x58, 0);
+        mem_.write<u64>(teb + 0x60, peb_);
+        mem_.write<u32>(teb + 0x68, 0);
+        for (int i = 0; i < 64; i++) mem_.write<u64>(teb + 0x1480 + i * 8ull, 0);
+    } else {
+        mem_.write<u32>(teb + 0x00, 0xFFFFFFFFu); // ExceptionList
+        mem_.write<u32>(teb + 0x04, (u32)stackHigh);
+        mem_.write<u32>(teb + 0x08, (u32)stackLow);
+        mem_.write<u32>(teb + 0x0C, 0);
+        mem_.write<u32>(teb + 0x10, 0);
+        mem_.write<u32>(teb + 0x14, 0);
+        mem_.write<u32>(teb + 0x18, (u32)teb);
+        mem_.write<u32>(teb + 0x20, processId_);
+        mem_.write<u32>(teb + 0x24, tid);
+        mem_.write<u32>(teb + 0x2C, 0);
+        mem_.write<u32>(teb + 0x30, (u32)peb_);
+        mem_.write<u32>(teb + 0x34, 0);
+        for (int i = 0; i < 64; i++) mem_.write<u32>(teb + 0xE10 + i * 4ull, 0);
+    }
 }
 
 void Machine::setupMainStackAndEntry()
@@ -844,32 +972,42 @@ void Machine::setupMainStackAndEntry()
 
     tlsQueue_ = image_.tlsCallbacks;
     tlsIndex_ = 0;
+    const u64 stackTop = stackTop_ - ENTRY_STACK_HEADROOM;
     if (!tlsQueue_.empty()) {
         t.regs.rip = tlsQueue_[0];
-        t.regs.gpr[RCX] = imageBase_;
-        t.regs.gpr[RDX] = 1; // DLL_PROCESS_ATTACH
-        t.regs.gpr[R8] = 0;
-        t.regs.gpr[RSP] = stackTop_ - ENTRY_STACK_HEADROOM;
-        mem_.write<u64>(t.regs.gpr[RSP], tlsSentinel_);
+        if (is64_) {
+            t.regs.gpr[RCX] = imageBase_;
+            t.regs.gpr[RDX] = 1; // DLL_PROCESS_ATTACH
+            t.regs.gpr[R8] = 0;
+            t.regs.gpr[RSP] = stackTop;
+            mem_.write<u64>(t.regs.gpr[RSP], tlsSentinel_);
+        } else {
+            t.regs.gpr[RSP] = stackTop;
+            mem_.write<u32>(t.regs.gpr[RSP], (u32)tlsSentinel_);
+            mem_.write<u32>(t.regs.gpr[RSP] + 4, (u32)imageBase_);
+            mem_.write<u32>(t.regs.gpr[RSP] + 8, 1);
+            mem_.write<u32>(t.regs.gpr[RSP] + 12, 0);
+        }
     } else {
-        t.regs.gpr[RSP] = stackTop_ - ENTRY_STACK_HEADROOM;
-        mem_.write<u64>(t.regs.gpr[RSP], processSentinel_);
+        t.regs.gpr[RSP] = stackTop;
+        if (is64_) mem_.write<u64>(t.regs.gpr[RSP], processSentinel_);
+        else mem_.write<u32>(t.regs.gpr[RSP], (u32)processSentinel_);
         atMainEntry_ = true;
     }
     threads_.push_back(t);
     activeThread_ = 0;
-    t.regs.gsbase = teb;
-    cpu_.reset(t.regs.rip, t.regs.gpr[RSP], 0);
+    t.regs.gsbase = is64_ ? teb : 0;
+    t.regs.fsbase = is64_ ? 0 : teb;
+    cpu_.reset(t.regs.rip, t.regs.gpr[RSP], is64_ ? 0 : teb);
     cpu_.r = t.regs;
-    cpu_.r.fsbase = 0;
-    cpu_.r.gsbase = teb;
 }
 
 u64 Machine::allocGuest(u64 size, bool exec)
 {
     if (size == 0) size = PAGE_SIZE;
     u8 perm = exec ? PERM_RWX : PERM_RW;
-    auto va = mem_.alloc(size, 0x0000000002000000ull, 0x00007FF000000000ull, perm);
+    const u64 hi = is64_ ? 0x00007FF000000000ull : 0x000000007FFF0000ull;
+    auto va = mem_.alloc(size, 0x0000000002000000ull, hi, perm);
     if (!va) return 0;
     allocs_[*va] = (size + PAGE_SIZE - 1) & PAGE_MASK;
     return *va;
@@ -1000,10 +1138,17 @@ u64 Machine::createGuestThread(u64 start, u64 param, u64 stackSize, u32& tid, bo
     t.regs = Registers{};
     t.regs.rflags = 0x202;
     t.regs.rip = start;
-    t.regs.gpr[RSP] = top - ENTRY_STACK_HEADROOM;
-    t.regs.gpr[RCX] = param;
-    t.regs.gsbase = teb;
-    mem_.write<u64>(t.regs.gpr[RSP], threadSentinel_);
+    if (is64_) {
+        t.regs.gpr[RSP] = top - ENTRY_STACK_HEADROOM;
+        t.regs.gpr[RCX] = param;
+        mem_.write<u64>(t.regs.gpr[RSP], threadSentinel_);
+        t.regs.gsbase = teb;
+    } else {
+        t.regs.gpr[RSP] = top - ENTRY_STACK_HEADROOM;
+        mem_.write<u32>(t.regs.gpr[RSP], (u32)threadSentinel_);
+        mem_.write<u32>(t.regs.gpr[RSP] + 4, (u32)param);
+        t.regs.fsbase = teb;
+    }
     t.handle = env_.allocHandle([&] {
         HandleInfo h;
         h.type = HandleInfo::Thread;
@@ -1078,8 +1223,8 @@ void Machine::switchThread()
         t.sleeping = false;
         activeThread_ = (int)idx;
         cpu_.r = t.regs;
-        cpu_.r.fsbase = 0;
-        cpu_.r.gsbase = t.teb;
+        cpu_.r.fsbase = is64_ ? 0 : t.teb;
+        cpu_.r.gsbase = is64_ ? t.teb : 0;
         instrSinceSwitch_ = 0;
         return;
     }
@@ -1324,8 +1469,8 @@ bool Machine::runThreadUntilExit(u32 tid, u32 maxInstructions)
         }
         activeThread_ = target;
         cpu_.r = t.regs;
-        cpu_.r.fsbase = 0;
-        cpu_.r.gsbase = t.teb;
+        cpu_.r.fsbase = is64_ ? 0 : t.teb;
+        cpu_.r.gsbase = is64_ ? t.teb : 0;
         if (placeholderAt(cpu_.r.rip)) {
             neutralisePlaceholder();
             if (faulted_) { failed = true; break; }
@@ -1500,13 +1645,13 @@ void Machine::setLastError(u32 e)
 {
     env_.setLastError(e);
     u64 tebVa = teb();
-    if (tebVa) mem_.write<u32>(tebVa + 0x68, e);
+    if (tebVa) mem_.write<u32>(tebVa + (is64_ ? 0x68 : 0x34), e);
 }
 
 void Machine::syncLastError()
 {
     u64 tebVa = teb();
-    if (tebVa) mem_.write<u32>(tebVa + 0x68, env_.lastError());
+    if (tebVa) mem_.write<u32>(tebVa + (is64_ ? 0x68 : 0x34), env_.lastError());
 }
 
 u64 Machine::tlsGet(size_t slot) const
@@ -1514,7 +1659,12 @@ u64 Machine::tlsGet(size_t slot) const
     u64 tebVa = teb();
     if (!tebVa || slot >= 64) return 0;
     u64 v = 0;
-    mem_.read(tebVa + 0x1480 + slot * 8, v);
+    if (is64_) mem_.read(tebVa + 0x1480 + slot * 8, v);
+    else {
+        u32 v32 = 0;
+        mem_.read(tebVa + 0xE10 + slot * 4, v32);
+        v = v32;
+    }
     return v;
 }
 
@@ -1522,7 +1672,8 @@ void Machine::tlsSet(size_t slot, u64 v)
 {
     u64 tebVa = teb();
     if (!tebVa || slot >= 64) return;
-    mem_.write(tebVa + 0x1480 + slot * 8, v);
+    if (is64_) mem_.write(tebVa + 0x1480 + slot * 8, v);
+    else mem_.write<u32>(tebVa + 0xE10 + slot * 4, (u32)v);
 }
 
 void Machine::logApi(const std::string& module, const std::string& name,
@@ -1591,16 +1742,27 @@ bool Machine::handleStub(u64 addr)
         tlsIndex_++;
         if (tlsIndex_ < tlsQueue_.size()) {
             cpu_.r.rip = tlsQueue_[tlsIndex_];
-            cpu_.r.gpr[RSP] = stackTop_ - 8;
-            mem_.write<u64>(cpu_.r.gpr[RSP], tlsSentinel_);
-            cpu_.r.gpr[RCX] = imageBase_;
-            cpu_.r.gpr[RDX] = 1;
-            cpu_.r.gpr[R8] = 0;
+            cpu_.r.gpr[RSP] = stackTop_ - ENTRY_STACK_HEADROOM;
+            if (is64_) {
+                mem_.write<u64>(cpu_.r.gpr[RSP], tlsSentinel_);
+                cpu_.r.gpr[RCX] = imageBase_;
+                cpu_.r.gpr[RDX] = 1;
+                cpu_.r.gpr[R8] = 0;
+            } else {
+                mem_.write<u32>(cpu_.r.gpr[RSP], (u32)tlsSentinel_);
+                mem_.write<u32>(cpu_.r.gpr[RSP] + 4, (u32)imageBase_);
+                mem_.write<u32>(cpu_.r.gpr[RSP] + 8, 1);
+                mem_.write<u32>(cpu_.r.gpr[RSP] + 12, 0);
+            }
         } else {
             cpu_.r.rip = entryPoint_;
-            cpu_.r.gpr[RSP] = stackTop_ - 8;
-            mem_.write<u64>(cpu_.r.gpr[RSP], processSentinel_);
-            cpu_.r.gpr[RCX] = 0;
+            cpu_.r.gpr[RSP] = stackTop_ - ENTRY_STACK_HEADROOM;
+            if (is64_) {
+                mem_.write<u64>(cpu_.r.gpr[RSP], processSentinel_);
+                cpu_.r.gpr[RCX] = 0;
+            } else {
+                mem_.write<u32>(cpu_.r.gpr[RSP], (u32)processSentinel_);
+            }
             atMainEntry_ = true;
         }
         return true;
@@ -1616,17 +1778,28 @@ bool Machine::handleStub(u64 addr)
 
     u64 rsp = cpu_.r.gpr[RSP];
     u64 argv[16] = {};
-    argv[0] = cpu_.r.gpr[RCX];
-    argv[1] = cpu_.r.gpr[RDX];
-    argv[2] = cpu_.r.gpr[R8];
-    argv[3] = cpu_.r.gpr[R9];
-    for (int i = 4; i < 16; i++) {
-        u64 v = 0;
-        mem_.read(rsp + 0x28 + (u64)(i - 4) * 8, v);
-        argv[i] = v;
+    const ApiDef* def = registry_.find(module, name);
+    int argc = def ? (int)def->params.size() : 0;
+    if (is64_) {
+        argv[0] = cpu_.r.gpr[RCX];
+        argv[1] = cpu_.r.gpr[RDX];
+        argv[2] = cpu_.r.gpr[R8];
+        argv[3] = cpu_.r.gpr[R9];
+        for (int i = 4; i < 16; i++) {
+            u64 v = 0;
+            mem_.read(rsp + 0x28 + (u64)(i - 4) * 8, v);
+            argv[i] = v;
+        }
+    } else {
+        // Win32 stdcall/cdecl: every argument is a 32-bit stack slot starting
+        // above the return address.
+        for (int i = 0; i < 16; i++) {
+            u32 v = 0;
+            if (!mem_.read<u32>(rsp + 4 + (u64)i * 4, v)) break;
+            argv[i] = v;
+        }
     }
 
-    const ApiDef* def = registry_.find(module, name);
     bool unimplemented = false;
     u64 result = 0;
     if (def && def->handler) {
@@ -1641,7 +1814,7 @@ bool Machine::handleStub(u64 addr)
 
     std::string argsText;
     if (def) argsText = format_api_args(*this, *def, argv);
-    else argsText = format_unknown_args(*this, argv, 4);
+    else argsText = format_unknown_args(*this, argv, is64_ ? 4 : 8);
     bool nt = (def && def->returnsNtStatus) ||
               module == "ntdll.dll" || starts_with(name, "Nt");
     std::string resultText;
@@ -1649,17 +1822,31 @@ bool Machine::handleStub(u64 addr)
     else if (def && def->returnsBool) resultText = result ? "TRUE" : "FALSE";
     else resultText = hex(result) + " (" + std::to_string((s64)result) + ")";
     logApi(module, name, argsText, resultText, result, unimplemented,
-           argv, def ? std::min<size_t>(def->params.size(), 16) : 4);
+           argv, def ? std::min<size_t>(def->params.size(), 16) : (is64_ ? 4 : 8));
 
-    cpu_.set_reg(RAX, 8, result);
     u64 retAddr = 0;
-    if (!mem_.read(rsp, retAddr)) {
+    if (!mem_.read(rsp, &retAddr, is64_ ? 8 : 4)) {
         faulted_ = true;
         error_ = "API return address unreadable";
         return true;
     }
-    cpu_.r.rip = retAddr;
-    cpu_.r.gpr[RSP] = rsp + 8;
+    if (is64_) {
+        cpu_.set_reg(RAX, 8, result);
+        cpu_.r.rip = retAddr;
+        cpu_.r.gpr[RSP] = rsp + 8;
+    } else {
+        // cdecl callers clean their own arguments; stdcall APIs clean here.
+        const bool cdeclCall = module == "msvcrt.dll" || module == "ucrtbase.dll" ||
+                               starts_with(name, "wsprintf") ||
+                               starts_with(name, "sprintf") ||
+                               starts_with(name, "vsnprintf") ||
+                               starts_with(name, "_snprintf");
+        const int clean = cdeclCall ? 0 : std::min(argc, 16);
+        cpu_.set_reg(RAX, 4, (u32)result);
+        cpu_.set_reg(RDX, 4, (u32)(result >> 32));
+        cpu_.r.rip = (u32)retAddr;
+        cpu_.r.gpr[RSP] = ((u32)rsp + 4 + (u32)clean * 4) & 0xFFFFFFFFull;
+    }
     return true;
 }
 

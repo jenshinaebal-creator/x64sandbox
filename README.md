@@ -1,10 +1,10 @@
 # x64 Sandbox
 
-A Windows x64 user-mode emulator and malware analysis bench for Linux. It loads
-PE32+ executables, builds a Windows-like process environment (PEB/TEB, KUSER
-shared data, registry, virtual filesystem), executes the sample instruction by
-instruction on a software x86-64 CPU, and exposes the whole machine through a
-Qt GUI.
+A Windows x64 and x86 user-mode emulator and malware analysis bench for Linux.
+It loads PE32+ and PE32 executables, builds a Windows-like process environment
+(PEB/TEB, KUSER shared data, registry, virtual filesystem), executes the sample
+instruction by instruction on a software x86-64/x86 CPU, and exposes the whole
+machine through a Qt GUI.
 
 The goal is debugging malware in a contained environment, not perfect Windows
 compatibility. Everything runs inside the emulator; the guest never gains
@@ -218,6 +218,26 @@ numbers, parses ACPI tables, or hashes `ntdll.dll` will still notice the
 difference. Fake system modules only expose a small MZ header and the stubs
 that are actually used.
 
+## 32-bit PE images
+
+PE32 (i386) samples load through the same pipeline with a 32-bit process view:
+
+- PE32 optional header, 32-bit preferred base, 4-byte IAT and ordinal thunks,
+  HIGHLOW/HIGH/LOW base relocations and 32-bit TLS callback arrays.
+- CPU compatibility mode: default 32-bit operand and address size, no REX
+  prefixes, `INC`/`DEC` short forms, `PUSHAD`/`POPAD`, 32-bit ModRM/absolute
+  addressing, 32-bit stack pushes, calls and returns.
+- Win32 calling conventions: API arguments come from the stack, stdcall
+  handlers clean their own arguments, cdecl/CRT imports leave cleanup to the
+  caller, and results return in `EAX`.
+- 32-bit TEB at `fs:[0x30]` with 32-bit PEB, LDR list, TLS slots at `0xE10`,
+  and `LastErrorValue` at `0x34`.
+- Module and stub allocation stays below 4 GiB; the sentinel module moves to
+  `0x7FFD0000`.
+
+`samples32/build.sh` builds the regression set with i686 mingw-w64:
+`hello32.exe`, `arith32.exe`, `threads32.exe`, `sse32.exe`.
+
 ## Memory dump format
 
 ```
@@ -234,13 +254,14 @@ with the datablock offsets, or use the JSON to rebuild a sparse image.
 
 ```
 src/common/       types, sparse paged memory, dump writer
-src/cpu/          decoder/interpreter, SSE map, flags, x87 subset
-src/pe/           PE32+ parser, mapper, imports/exports/relocations/TLS
+src/cpu/          decoder/interpreter, SSE/AVX map, flags, x87 subset
+src/pe/           PE32/PE32+ parser, mapper, imports/exports/relocations/TLS
 src/runtime/      virtual environment, API registry/handlers, anti-VM,
                   machine (PEB/TEB, threads, time, stubs, syscalls)
 src/mcp/          MCP JSON-RPC protocol + Streamable HTTP daemon
 src/gui/          Qt6 Widgets UI, worker thread, console and analysis tabs
-samples/          small test programs built with mingw-w64
+samples/          x64 test programs built with mingw-w64
+samples32/        x86 test programs built with mingw-w64
 ```
 
 ## Known limits
@@ -258,6 +279,9 @@ samples/          small test programs built with mingw-w64
   null-terminator writes after a simulated network failure. Set
   `X64SANDBOX_NO_NULL_PAGE=1` to keep it unmapped for anti-VM-sensitive
   analysis.
+- 32-bit coverage is strongest on Win32, CRT and SSE/x87 paths. C++ STL or
+  locale-heavy x86 binaries can still reach unimplemented CRT internals that the
+  x64 CRT path does not touch.
 - No real SEH unwinding; `__C_specific_handler` is a stub. C++ exceptions in
   guest code are not unwound.
 - No kernel, no driver emulation, no real network. TCP connect/send/recv are

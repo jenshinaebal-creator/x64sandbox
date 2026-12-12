@@ -14,6 +14,7 @@ RegistersTab::RegistersTab(QWidget* parent) : QWidget(parent)
     auto* top = new QLabel(this);
     top->setText("CPU state (Windows x64 fastcall)");
     top->setObjectName("sectionLabel");
+    title_ = top;
     layout->addWidget(top);
 
     table_ = new QTableWidget(this);
@@ -42,6 +43,10 @@ RegistersTab::RegistersTab(QWidget* parent) : QWidget(parent)
 
 void RegistersTab::updateSnapshot(const SnapshotData& snap)
 {
+    if (title_) {
+        title_->setText(snap.is64 ? "CPU state (Windows x64 fastcall)"
+                                  : "CPU state (Windows x86 stdcall)");
+    }
     int rows = snap.regNames.size();
     if (table_->rowCount() != rows) {
         table_->setRowCount(rows);

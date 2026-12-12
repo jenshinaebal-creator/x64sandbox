@@ -22,9 +22,9 @@ namespace {
 constexpr int kMaxRecords = 40000;
 constexpr int kMaxVisible = 20000;
 
-QString hexAddress(quint64 value)
+QString hexAddress(quint64 value, int digits)
 {
-    return QString("0x") + QString::number(value, 16).rightJustified(16, '0').toUpper();
+    return QString("0x") + QString::number(value, 16).rightJustified(digits, '0').toUpper();
 }
 
 } // namespace
@@ -72,7 +72,7 @@ DisasmTab::DisasmTab(QWidget* parent) : QWidget(parent)
         quint64 addr = addressAtBlock(cursor.blockNumber());
         if (addr)
             rip_->setToolTip(QString("cursor: %1 - double-click to toggle a breakpoint")
-                                 .arg(hexAddress(addr)));
+                                 .arg(hexAddress(addr, addressDigits_)));
     });
     view_->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(view_, &QPlainTextEdit::customContextMenuRequested, this, [this](const QPoint& pos) {
@@ -92,7 +92,7 @@ DisasmTab::DisasmTab(QWidget* parent) : QWidget(parent)
             QGuiApplication::clipboard()->setText(
                 view_->cursorForPosition(pos).block().text());
         } else if (chosen == copyAddr) {
-            QGuiApplication::clipboard()->setText(hexAddress(addr));
+            QGuiApplication::clipboard()->setText(hexAddress(addr, addressDigits_));
         }
     });
     layout->addWidget(view_, 1);
@@ -117,7 +117,7 @@ bool DisasmTab::eventFilter(QObject* watched, QEvent* event)
 QString DisasmTab::formatRecord(const TraceRecord& record) const
 {
     const QString marker = breakpoints_.contains(record.rip) ? QStringLiteral("\u25CF") : " ";
-    return QString("%1 %2  %3").arg(marker, hexAddress(record.rip), record.text);
+    return QString("%1 %2  %3").arg(marker, hexAddress(record.rip, addressDigits_), record.text);
 }
 
 void DisasmTab::addRecords(const QVector<TraceRecord>& records)
@@ -156,7 +156,16 @@ void DisasmTab::clearAll()
 void DisasmTab::setRip(quint64 rip)
 {
     currentRip_ = rip;
-    rip_->setText("rip: " + hexAddress(rip));
+    rip_->setText("rip: " + hexAddress(rip, addressDigits_));
+}
+
+void DisasmTab::setIs64(bool is64)
+{
+    const int digits = is64 ? 16 : 8;
+    if (addressDigits_ == digits) return;
+    addressDigits_ = digits;
+    rip_->setText("rip: " + hexAddress(currentRip_, addressDigits_));
+    scheduleRebuild();
 }
 
 void DisasmTab::setBreakpoints(const QSet<quint64>& breakpoints)
@@ -220,7 +229,7 @@ void DisasmTab::rebuild()
 void DisasmTab::goToRip()
 {
     if (!currentRip_) return;
-    const QString needle = hexAddress(currentRip_);
+    const QString needle = hexAddress(currentRip_, addressDigits_);
     QTextCursor cursor(view_->document()->lastBlock());
     for (int i = 0; i < kMaxVisible && cursor.block().isValid(); i++) {
         if (cursor.block().text().contains(needle, Qt::CaseSensitive)) {
@@ -238,8 +247,8 @@ quint64 DisasmTab::addressAtBlock(int blockNumber) const
     if (!block.isValid()) return 0;
     const QString text = block.text().trimmed();
     const int marker = text.indexOf("0x");
-    if (marker < 0 || marker + 2 + 16 > text.size()) return 0;
+    if (marker < 0 || marker + 2 + addressDigits_ > text.size()) return 0;
     bool ok = false;
-    const quint64 addr = text.mid(marker + 2, 16).toULongLong(&ok, 16);
+    const quint64 addr = text.mid(marker + 2, addressDigits_).toULongLong(&ok, 16);
     return ok ? addr : 0;
 }

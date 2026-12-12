@@ -35,6 +35,40 @@ struct DataDir {
     u32 size;
 };
 
+struct OptHeader32 {
+    u16 magic;
+    u8  majorLinkerVersion;
+    u8  minorLinkerVersion;
+    u32 sizeOfCode;
+    u32 sizeOfInitializedData;
+    u32 sizeOfUninitializedData;
+    u32 addressOfEntryPoint;
+    u32 baseOfCode;
+    u32 baseOfData;
+    u32 imageBase;
+    u32 sectionAlignment;
+    u32 fileAlignment;
+    u16 osMajor;
+    u16 osMinor;
+    u16 imageMajor;
+    u16 imageMinor;
+    u16 subsystemMajor;
+    u16 subsystemMinor;
+    u32 win32VersionValue;
+    u32 sizeOfImage;
+    u32 sizeOfHeaders;
+    u32 checksum;
+    u16 subsystem;
+    u16 dllCharacteristics;
+    u32 sizeOfStackReserve;
+    u32 sizeOfStackCommit;
+    u32 sizeOfHeapReserve;
+    u32 sizeOfHeapCommit;
+    u32 loaderFlags;
+    u32 numberOfRvaAndSizes;
+    DataDir directories[16];
+};
+
 struct OptHeader64 {
     u16 magic;
     u8  majorLinkerVersion;
@@ -147,21 +181,43 @@ bool PeLoader::parseBuffer(std::vector<u8> data, const std::string& name,
     size_t optOff = coffOff + 20;
     u16 magic = 0;
     if (!rd(d, optOff, magic)) { err = "missing optional header"; return false; }
-    if (magic != 0x20B) {
-        err = magic == 0x10B ? "32-bit PE images are not supported" : "bad optional header magic";
+
+    DataDir dirs[16] = {};
+    u32 numDirs = 0;
+    if (magic == 0x10B) {
+        OptHeader32 opt{};
+        if (!rd(d, optOff, opt)) { err = "truncated optional header"; return false; }
+        out.is64 = false;
+        out.preferredBase = opt.imageBase;
+        out.entryPointRva = opt.addressOfEntryPoint;
+        out.sizeOfImage = opt.sizeOfImage;
+        out.sizeOfHeaders = opt.sizeOfHeaders;
+        out.subsystem = opt.subsystem;
+        out.dllCharacteristics = opt.dllCharacteristics;
+        out.checksum = opt.checksum;
+        out.stackReserve = opt.sizeOfStackReserve;
+        out.stackCommit = opt.sizeOfStackCommit;
+        numDirs = std::min<u32>(opt.numberOfRvaAndSizes, 16);
+        for (u32 i = 0; i < numDirs; i++) dirs[i] = opt.directories[i];
+    } else if (magic == 0x20B) {
+        OptHeader64 opt{};
+        if (!rd(d, optOff, opt)) { err = "truncated optional header"; return false; }
+        out.is64 = true;
+        out.preferredBase = opt.imageBase;
+        out.entryPointRva = opt.addressOfEntryPoint;
+        out.sizeOfImage = opt.sizeOfImage;
+        out.sizeOfHeaders = opt.sizeOfHeaders;
+        out.subsystem = opt.subsystem;
+        out.dllCharacteristics = opt.dllCharacteristics;
+        out.checksum = opt.checksum;
+        out.stackReserve = opt.sizeOfStackReserve;
+        out.stackCommit = opt.sizeOfStackCommit;
+        numDirs = std::min<u32>(opt.numberOfRvaAndSizes, 16);
+        for (u32 i = 0; i < numDirs; i++) dirs[i] = opt.directories[i];
+    } else {
+        err = "bad optional header magic";
         return false;
     }
-
-    OptHeader64 opt{};
-    if (!rd(d, optOff, opt)) { err = "truncated optional header"; return false; }
-    out.is64 = true;
-    out.preferredBase = opt.imageBase;
-    out.entryPointRva = opt.addressOfEntryPoint;
-    out.sizeOfImage = opt.sizeOfImage;
-    out.sizeOfHeaders = opt.sizeOfHeaders;
-    out.subsystem = opt.subsystem;
-    out.dllCharacteristics = opt.dllCharacteristics;
-    out.checksum = opt.checksum;
 
     if (out.sizeOfImage == 0 || out.sizeOfImage > 0x40000000) {
         err = "implausible SizeOfImage";
@@ -197,9 +253,9 @@ bool PeLoader::parseBuffer(std::vector<u8> data, const std::string& name,
         return false;
     };
 
-    if (opt.numberOfRvaAndSizes > DIR_IMPORT && opt.directories[DIR_IMPORT].virtualAddress) {
+    if (numDirs > DIR_IMPORT && dirs[DIR_IMPORT].virtualAddress) {
         u32 off = 0;
-        if (out.rvaToOffset(opt.directories[DIR_IMPORT].virtualAddress, off)) {
+        if (out.rvaToOffset(dirs[DIR_IMPORT].virtualAddress, off)) {
             for (int i = 0; i < 512; i++) {
                 size_t o = off + (size_t)i * 20;
                 u32 oft = 0, ts = 0, fc = 0, nameRva = 0, ft = 0;
@@ -212,14 +268,22 @@ bool PeLoader::parseBuffer(std::vector<u8> data, const std::string& name,
                 u32 thunkRva = oft ? oft : ft;
                 u32 thunkOff = 0;
                 if (!out.rvaToOffset(thunkRva, thunkOff)) continue;
+                const int thunkSize = out.is64 ? 8 : 4;
                 for (int j = 0; j < 65536; j++) {
                     u64 val = 0;
-                    if (!rd(d, thunkOff + (size_t)j * 8, val)) break;
+                    if (out.is64) {
+                        if (!rd(d, thunkOff + (size_t)j * thunkSize, val)) break;
+                    } else {
+                        u32 v32 = 0;
+                        if (!rd(d, thunkOff + (size_t)j * thunkSize, v32)) break;
+                        val = v32;
+                    }
                     if (val == 0) break;
                     PeImport imp;
                     imp.module = mod;
-                    imp.iatRva = ft + (u32)j * 8;
-                    if (val & (1ull << 63)) {
+                    imp.iatRva = ft + (u32)j * (u32)thunkSize;
+                    const u64 ordinalFlag = out.is64 ? (1ull << 63) : 0x80000000ull;
+                    if (val & ordinalFlag) {
                         imp.ordinal = (u16)(val & 0xFFFF);
                     } else {
                         u32 hintRva = (u32)(val & 0x7FFFFFFF);
@@ -236,9 +300,9 @@ bool PeLoader::parseBuffer(std::vector<u8> data, const std::string& name,
     }
 
     // Delay imports
-    if (opt.numberOfRvaAndSizes > DIR_DELAY_IMPORT && opt.directories[DIR_DELAY_IMPORT].virtualAddress) {
+    if (numDirs > DIR_DELAY_IMPORT && dirs[DIR_DELAY_IMPORT].virtualAddress) {
         u32 off = 0;
-        if (out.rvaToOffset(opt.directories[DIR_DELAY_IMPORT].virtualAddress, off)) {
+        if (out.rvaToOffset(dirs[DIR_DELAY_IMPORT].virtualAddress, off)) {
             for (int i = 0; i < 256; i++) {
                 size_t o = off + (size_t)i * 32;
                 u32 attrs = 0, nameRva = 0, hmod = 0, iat = 0, intRva = 0;
@@ -252,14 +316,22 @@ bool PeLoader::parseBuffer(std::vector<u8> data, const std::string& name,
                 u32 thunkRva = intRva ? intRva : iat;
                 u32 thunkOff = 0;
                 if (!out.rvaToOffset(thunkRva, thunkOff)) continue;
+                const int thunkSize = out.is64 ? 8 : 4;
                 for (int j = 0; j < 65536; j++) {
                     u64 val = 0;
-                    if (!rd(d, thunkOff + (size_t)j * 8, val)) break;
+                    if (out.is64) {
+                        if (!rd(d, thunkOff + (size_t)j * thunkSize, val)) break;
+                    } else {
+                        u32 v32 = 0;
+                        if (!rd(d, thunkOff + (size_t)j * thunkSize, v32)) break;
+                        val = v32;
+                    }
                     if (val == 0) break;
                     PeImport imp;
                     imp.module = mod;
-                    imp.iatRva = iat + (u32)j * 8;
-                    if (val & (1ull << 63)) {
+                    imp.iatRva = iat + (u32)j * (u32)thunkSize;
+                    const u64 ordinalFlag = out.is64 ? (1ull << 63) : 0x80000000ull;
+                    if (val & ordinalFlag) {
                         imp.ordinal = (u16)(val & 0xFFFF);
                     } else {
                         u32 hintRva = (u32)(val & 0x7FFFFFFF);
@@ -276,9 +348,9 @@ bool PeLoader::parseBuffer(std::vector<u8> data, const std::string& name,
     }
 
     // Exports
-    if (opt.numberOfRvaAndSizes > DIR_EXPORT && opt.directories[DIR_EXPORT].virtualAddress) {
+    if (numDirs > DIR_EXPORT && dirs[DIR_EXPORT].virtualAddress) {
         u32 off = 0;
-        if (out.rvaToOffset(opt.directories[DIR_EXPORT].virtualAddress, off) && off + 40 <= d.size()) {
+        if (out.rvaToOffset(dirs[DIR_EXPORT].virtualAddress, off) && off + 40 <= d.size()) {
             u32 nameRva = 0, baseOrd = 0, numFuncs = 0, numNames = 0, funcsRva = 0, namesRva = 0, ordsRva = 0;
             std::memcpy(&nameRva, d.data() + off + 12, 4);
             std::memcpy(&baseOrd, d.data() + off + 16, 4);
@@ -303,8 +375,8 @@ bool PeLoader::parseBuffer(std::vector<u8> data, const std::string& name,
                     PeExport ex;
                     ex.ordinal = (u32)(baseOrd + ord);
                     ex.rva = frva;
-                    if (frva >= opt.directories[DIR_EXPORT].virtualAddress &&
-                        frva < opt.directories[DIR_EXPORT].virtualAddress + opt.directories[DIR_EXPORT].size) {
+                    if (frva >= dirs[DIR_EXPORT].virtualAddress &&
+                        frva < dirs[DIR_EXPORT].virtualAddress + dirs[DIR_EXPORT].size) {
                         ex.forwarded = true;
                         readRvaString(frva, ex.forward);
                     }
@@ -331,12 +403,13 @@ bool PeLoader::parseBuffer(std::vector<u8> data, const std::string& name,
     }
 
     // TLS directory
-    if (opt.numberOfRvaAndSizes > DIR_TLS && opt.directories[DIR_TLS].virtualAddress) {
-        out.tlsDirectoryRva = opt.directories[DIR_TLS].virtualAddress;
+    if (numDirs > DIR_TLS && dirs[DIR_TLS].virtualAddress) {
+        out.tlsDirectoryRva = dirs[DIR_TLS].virtualAddress;
     }
 
-    out.hasRelocations = opt.numberOfRvaAndSizes > DIR_BASERELOC &&
-                         opt.directories[DIR_BASERELOC].virtualAddress != 0;
+    out.hasRelocations = numDirs > DIR_BASERELOC && dirs[DIR_BASERELOC].virtualAddress != 0;
+    out.relocRva = numDirs > DIR_BASERELOC ? dirs[DIR_BASERELOC].virtualAddress : 0;
+    out.relocSize = numDirs > DIR_BASERELOC ? dirs[DIR_BASERELOC].size : 0;
     return true;
 }
 
@@ -346,9 +419,14 @@ bool PeLoader::mapImage(Memory& mem, PeImage& img, const ImportResolver& resolve
     u64 base = img.preferredBase;
     bool ok = mem.alloc_at(base, img.sizeOfImage, PERM_RW);
     if (!ok) {
-        auto alt = mem.alloc(img.sizeOfImage, 0x0000000001000000ull, 0x00007FF000000000ull, PERM_RW);
+        const u64 hi = img.is64 ? 0x00007FF000000000ull : 0x000000007FFF0000ull;
+        auto alt = mem.alloc(img.sizeOfImage, 0x0000000001000000ull, hi, PERM_RW);
         if (!alt) { err = "out of guest address space"; return false; }
         base = *alt;
+    }
+    if (!img.is64 && base + img.sizeOfImage > 0x100000000ull) {
+        err = "32-bit image does not fit the guest address space";
+        return false;
     }
     img.imageBase = base;
 
@@ -383,19 +461,9 @@ bool PeLoader::mapImage(Memory& mem, PeImage& img, const ImportResolver& resolve
             err = "image requires relocation but has no relocation directory";
             return false;
         }
-        u32 relRva = 0;
-        // Find the base relocation directory again from the header bytes.
-        size_t optOff = img.data[0x3C] + 4 + 20;
-        u32 dirRva = 0, dirSize = 0;
-        if (optOff + 112 + 5 * 8 + 8 <= img.data.size()) {
-            std::memcpy(&dirRva, img.data.data() + optOff + 112 + 5 * 8, 4);
-            std::memcpy(&dirSize, img.data.data() + optOff + 112 + 5 * 8 + 4, 4);
-        }
-        (void)relRva;
-        (void)dirSize;
-        if (dirRva) {
+        if (img.relocRva) {
             u32 off = 0;
-            if (img.rvaToOffset(dirRva, off)) {
+            if (img.rvaToOffset(img.relocRva, off)) {
                 size_t pos = off;
                 while (pos + 8 <= img.data.size()) {
                     u32 pageRva = 0, blockSize = 0;
@@ -410,20 +478,25 @@ bool PeLoader::mapImage(Memory& mem, PeImage& img, const ImportResolver& resolve
                         u32 ofs = entry & 0xFFF;
                         u64 target = base + pageRva + ofs;
                         if (type == 0) continue;
-                        if (type == 10) {
+                        if (type == 10) { // DIR64
                             u64 v = 0;
                             if (!mem.read(target, v)) continue;
                             v += (u64)delta;
                             mem.write(target, v);
-                        } else if (type == 3) {
+                        } else if (type == 3) { // HIGHLOW
                             u32 v = 0;
                             if (!mem.read(target, v)) continue;
                             v += (u32)delta;
-                            mem.write(target, (u16)(v + 0x8000));
-                        } else if (type == 1 || type == 2) {
-                            u32 v = 0;
+                            mem.write(target, v);
+                        } else if (type == 2) { // HIGH
+                            u16 v = 0;
                             if (!mem.read(target, v)) continue;
-                            v += (u32)delta;
+                            v = (u16)(v + (u16)(delta >> 16));
+                            mem.write(target, v);
+                        } else if (type == 1) { // LOW
+                            u16 v = 0;
+                            if (!mem.read(target, v)) continue;
+                            v = (u16)(v + (u16)delta);
                             mem.write(target, v);
                         }
                     }
@@ -436,7 +509,12 @@ bool PeLoader::mapImage(Memory& mem, PeImage& img, const ImportResolver& resolve
     // Imports
     for (auto& imp : img.imports) {
         u64 stub = resolver(imp.module, imp.name, imp.ordinal);
-        if (!mem.write(base + imp.iatRva, stub)) {
+        if (!img.is64) {
+            if (!mem.write<u32>(base + imp.iatRva, (u32)stub)) {
+                err = "failed to write IAT entry";
+                return false;
+            }
+        } else if (!mem.write(base + imp.iatRva, stub)) {
             err = "failed to write IAT entry";
             return false;
         }
@@ -444,12 +522,24 @@ bool PeLoader::mapImage(Memory& mem, PeImage& img, const ImportResolver& resolve
 
     // TLS callbacks
     img.tlsCallbacks.clear();
-    if (img.tlsDirectoryRva && img.tlsDirectoryRva + 24 <= img.sizeOfImage) {
+    if (img.tlsDirectoryRva && img.tlsDirectoryRva + (img.is64 ? 24 : 12) <= img.sizeOfImage) {
         u64 cbVa = 0;
-        if (mem.read(base + img.tlsDirectoryRva + 24, cbVa) && cbVa) {
+        if (img.is64) {
+            mem.read(base + img.tlsDirectoryRva + 24, cbVa);
+        } else {
+            u32 cb32 = 0;
+            if (mem.read<u32>(base + img.tlsDirectoryRva + 12, cb32)) cbVa = cb32;
+        }
+        if (cbVa) {
             for (int i = 0; i < 256; i++) {
                 u64 cb = 0;
-                if (!mem.read(cbVa + i * 8ull, cb)) break;
+                if (img.is64) {
+                    if (!mem.read(cbVa + (u64)i * 8, cb)) break;
+                } else {
+                    u32 cb32 = 0;
+                    if (!mem.read<u32>(cbVa + (u64)i * 4, cb32)) break;
+                    cb = cb32;
+                }
                 if (cb == 0) break;
                 img.tlsCallbacks.push_back(cb);
             }

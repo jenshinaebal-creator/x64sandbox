@@ -92,6 +92,7 @@ public:
     void clearBreakHit() { breakHit_ = false; }
 
     bool loaded() const { return loaded_; }
+    bool is64() const { return is64_; }
     bool faulted() const { return faulted_; }
     bool finished() const { return finished_; }
     const std::string& error() const { return error_; }
@@ -236,6 +237,8 @@ private:
     u64 bumpArenaAlloc(u64 size, u64 align = 16);
     void writeUnicodeString(u64 recordVa, const std::string& utf8);
     void writeUnicodeStringInline(u64 fieldVa, const std::string& utf8);
+    void writeGuestPtr(u64 addr, u64 value);
+    u64 readGuestPtr(u64 addr) const;
     u64 buildUnicodeString(const std::string& utf8);
     void buildPebAndTeb(u64 teb, u32 tid, u64 stackLow, u64 stackHigh,
                         const std::string& threadName);
@@ -255,6 +258,7 @@ private:
     HostProfile profile_;
 
     bool loaded_ = false;
+    bool is64_ = true;
     bool faulted_ = false;
     bool finished_ = false;
     bool stopRequested_ = false;
@@ -281,6 +285,7 @@ private:
     u64 tlsSentinel_ = 0;
     u64 threadSentinel_ = 0;
     u64 processSentinel_ = 0;
+    u64 sentinelBase_ = 0x00007FFBFFF00000ull;
     std::vector<u64> tlsQueue_;
     size_t tlsIndex_ = 0;
     bool atMainEntry_ = false;

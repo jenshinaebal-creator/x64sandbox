@@ -107,16 +107,30 @@ void CPU::traceInsn(u64 rip, const u8* bytes, int len, const std::string& text)
 
 void CPU::push64(u64 v)
 {
-    r.gpr[RSP] -= 8;
-    mem_.write(r.gpr[RSP], &v, 8);
+    if (mode64_) {
+        r.gpr[RSP] -= 8;
+        mem_.write(r.gpr[RSP], &v, 8);
+    } else {
+        const u32 sp = (u32)r.gpr[RSP] - 4;
+        r.gpr[RSP] = sp;
+        const u32 v32 = (u32)v;
+        mem_.write(sp, &v32, 4);
+    }
 }
 
 u64 CPU::pop64()
 {
-    u64 v = 0;
-    mem_.read(r.gpr[RSP], &v, 8);
-    r.gpr[RSP] += 8;
-    return v;
+    if (mode64_) {
+        u64 v = 0;
+        mem_.read(r.gpr[RSP], &v, 8);
+        r.gpr[RSP] += 8;
+        return v;
+    }
+    const u32 sp = (u32)r.gpr[RSP];
+    u32 v32 = 0;
+    mem_.read(sp, &v32, 4);
+    r.gpr[RSP] = sp + 4;
+    return v32;
 }
 
 std::string CPU::disasmAt(u64 addr, int maxLen) const
@@ -143,6 +157,7 @@ bool CPU::step()
     DecodeCtx c{*this, mem_};
     c.startIp = r.rip;
     c.ip = r.rip;
+    c.mode64 = mode64_;
 
     auto peek = [&](u8& b) -> bool {
         if (!(mem_.perm_at(c.ip) & PERM_EXEC)) return false;
@@ -153,7 +168,7 @@ bool CPU::step()
     for (;;) {
         u8 b = 0;
         if (!peek(b)) return fault("instruction fetch fault");
-        bool rexByte = (b >= 0x40 && b <= 0x4F);
+        bool rexByte = mode64_ && (b >= 0x40 && b <= 0x4F);
         if (b == 0x66) { c.op16 = true; c.fetch(b); }
         else if (b == 0x67) { c.addr32 = true; c.fetch(b); }
         else if (b == 0xF0) { c.lock = true; c.fetch(b); }
@@ -260,18 +275,62 @@ bool CPU::step()
         }
     } else {
         switch (op) {
+        case 0x40: case 0x41: case 0x42: case 0x43:
+        case 0x44: case 0x45: case 0x46: case 0x47: {
+            int idx = (op - 0x40) & 7;
+            u64 v = get_reg(idx, 4);
+            const bool carry = cf();
+            set_reg(idx, 4, add_flags(*this, v, 1, 4, false));
+            setf(FLAG_CF, carry);
+            T("inc " + regS(idx, 4));
+            break;
+        }
+        case 0x48: case 0x49: case 0x4A: case 0x4B:
+        case 0x4C: case 0x4D: case 0x4E: case 0x4F: {
+            int idx = (op - 0x48) & 7;
+            u64 v = get_reg(idx, 4);
+            const bool carry = cf();
+            set_reg(idx, 4, sub_flags(*this, v, 1, 4, false));
+            setf(FLAG_CF, carry);
+            T("dec " + regS(idx, 4));
+            break;
+        }
         case 0x50: case 0x51: case 0x52: case 0x53:
         case 0x54: case 0x55: case 0x56: case 0x57: {
             int idx = (op - 0x50) | (c.rexPresent && (c.rex & 1) ? 8 : 0);
-            push64(get_reg(idx, 8));
-            T("push " + regS(idx, 8));
+            const int rs = mode64_ ? 8 : 4;
+            push64(get_reg(idx, rs));
+            T("push " + regS(idx, rs));
             break;
         }
         case 0x58: case 0x59: case 0x5A: case 0x5B:
         case 0x5C: case 0x5D: case 0x5E: case 0x5F: {
             int idx = (op - 0x58) | (c.rexPresent && (c.rex & 1) ? 8 : 0);
-            set_reg(idx, 8, pop64());
-            T("pop " + regS(idx, 8));
+            const int rs = mode64_ ? 8 : 4;
+            set_reg(idx, rs, pop64());
+            T("pop " + regS(idx, rs));
+            break;
+        }
+        case 0x60: {
+            if (mode64_) { c.faulted = true; c.fault = "invalid opcode 60 in long mode"; break; }
+            const u32 sp = (u32)get_reg(RSP, 4);
+            for (int idx : {RAX, RCX, RDX, RBX}) push64(get_reg(idx, 4));
+            push64(sp);
+            for (int idx : {RBP, RSI, RDI}) push64(get_reg(idx, 4));
+            T("pushad");
+            break;
+        }
+        case 0x61: {
+            if (mode64_) { c.faulted = true; c.fault = "invalid opcode 61 in long mode"; break; }
+            set_reg(RDI, 4, pop64());
+            set_reg(RSI, 4, pop64());
+            set_reg(RBP, 4, pop64());
+            (void)pop64(); // saved ESP
+            set_reg(RBX, 4, pop64());
+            set_reg(RDX, 4, pop64());
+            set_reg(RCX, 4, pop64());
+            set_reg(RAX, 4, pop64());
+            T("popad");
             break;
         }
         case 0x63: { // movsxd
@@ -449,22 +508,24 @@ bool CPU::step()
         case 0x8F: {
             RM m;
             if (parse_modrm(c, m)) {
+                const int ps = mode64_ ? 8 : 4;
                 u64 v = pop64();
-                write_rm(m, 8, v);
-                T("pop " + rmS(m, 8));
+                write_rm(m, ps, v);
+                T("pop " + rmS(m, ps));
             }
             break;
         }
         case 0x90: case 0x91: case 0x92: case 0x93:
         case 0x94: case 0x95: case 0x96: case 0x97: {
             int idx = (op - 0x90) | (c.rexPresent && (c.rex & 1) ? 8 : 0);
+            const int rs = mode64_ ? 8 : 4;
             if (idx == 0) {
                 T("nop");
             } else {
-                u64 a = get_reg(RAX, 8), b = get_reg(idx, 8);
-                set_reg(RAX, 8, b);
-                set_reg(idx, 8, a);
-                T("xchg " + regS(RAX, 8) + ", " + regS(idx, 8));
+                u64 a = get_reg(RAX, rs), b = get_reg(idx, rs);
+                set_reg(RAX, rs, b);
+                set_reg(idx, rs, a);
+                T("xchg " + regS(RAX, rs) + ", " + regS(idx, rs));
             }
             break;
         }
@@ -501,8 +562,13 @@ bool CPU::step()
         }
         case 0xA0: case 0xA1: case 0xA2: case 0xA3: {
             u64 addr = 0;
-            if (c.addr32) { u32 a; if (!c.imm32(a)) { c.faulted = true; c.fault = "truncated immediate"; break; } addr = a; }
-            else { if (!c.imm64(addr)) { c.faulted = true; c.fault = "truncated immediate"; break; } }
+            if (mode64_ && !c.addr32) {
+                if (!c.imm64(addr)) { c.faulted = true; c.fault = "truncated immediate"; break; }
+            } else {
+                u32 a = 0;
+                if (!c.imm32(a)) { c.faulted = true; c.fault = "truncated immediate"; break; }
+                addr = a;
+            }
             int size = (op <= 0xA1) ? 1 : osz;
             if (op == 0xA0 || op == 0xA2) size = 1;
             else size = osz;
@@ -803,10 +869,18 @@ bool CPU::step()
             break;
         }
         case 0xCF: {
-            u64 rip = pop64(); pop64(); u64 fl = pop64(); pop64(); pop64();
-            r.rflags = (fl & ~0x2ull) | 2;
-            c.ip = rip;
-            T("iretq");
+            if (mode64_) {
+                u64 rip = pop64(); pop64(); u64 fl = pop64(); pop64(); pop64();
+                r.rflags = (fl & ~0x2ull) | 2;
+                c.ip = rip;
+            } else {
+                u64 eip = pop64();
+                (void)pop64();
+                u64 fl = pop64();
+                r.rflags = (fl & ~0x2ull) | 2;
+                c.ip = (u32)eip;
+            }
+            T(mode64_ ? "iretq" : "iretd");
             break;
         }
         case 0xD8: case 0xD9: case 0xDA: case 0xDB:
@@ -831,7 +905,12 @@ bool CPU::step()
                     else m.baseReg = base | (c.rex & 1 ? 8 : 0);
                 } else if (rm == 5 && mod == 0) {
                     u32 d; if (!c.imm32(d)) { c.faulted = true; break; }
-                    m.ripRel = true; m.ripDisp = (s32)d;
+                    if (c.mode64) {
+                        m.ripRel = true; m.ripDisp = (s32)d;
+                    } else {
+                        m.absolute = true;
+                        m.absAddr = d;
+                    }
                 } else {
                     m.baseReg = rm | (c.rex & 1 ? 8 : 0);
                 }
@@ -856,6 +935,32 @@ bool CPU::step()
                 else if (op == 0xD9 && reg == 3) { d = xpop(); wrmem(4, d); T("fstp dword [" + hex(ea) + "]"); }
                 else if (op == 0xDD && reg == 2) { wrmem(8, xst(0)); T("fst qword [" + hex(ea) + "]"); }
                 else if (op == 0xDD && reg == 3) { d = xpop(); wrmem(8, d); T("fstp qword [" + hex(ea) + "]"); }
+                else if (op == 0xDB && reg == 0) {
+                    s32 v = 0;
+                    if (!mem_.read(ea, v)) { c.faulted = true; c.fault = "fild dword fault"; break; }
+                    xpush((double)v);
+                    T("fild dword [" + hex(ea) + "]");
+                } else if (op == 0xDB && (reg == 1 || reg == 2 || reg == 3)) {
+                    const s32 v = (reg == 1) ? (s32)xst(0) : (s32)std::nearbyint(xst(0));
+                    if (!mem_.write(ea, v)) { c.faulted = true; c.fault = "fist dword fault"; break; }
+                    if (reg != 2) xpop();
+                    T(reg == 1 ? "fisttp dword" : reg == 2 ? "fist dword" : "fistp dword");
+                } else if (op == 0xDF && reg == 0) {
+                    s16 v = 0;
+                    if (!mem_.read(ea, v)) { c.faulted = true; c.fault = "fild word fault"; break; }
+                    xpush((double)v);
+                    T("fild word");
+                } else if (op == 0xDF && reg == 5) {
+                    s64 v = 0;
+                    if (!mem_.read(ea, v)) { c.faulted = true; c.fault = "fild qword fault"; break; }
+                    xpush((double)v);
+                    T("fild qword");
+                } else if (op == 0xDF && reg == 7) {
+                    const s64 v = (s64)std::nearbyint(xst(0));
+                    if (!mem_.write(ea, v)) { c.faulted = true; c.fault = "fistp qword fault"; break; }
+                    xpop();
+                    T("fistp qword");
+                }
                 else if (op == 0xD8 && reg == 0) { rdmem(4, d); xst(0) += d; T("fadd dword"); }
                 else if (op == 0xDC && reg == 0) { rdmem(8, d); xst(0) += d; T("fadd qword"); }
                 else if (op == 0xD8 && reg == 1) { rdmem(4, d); xst(0) *= d; T("fmul dword"); }
@@ -1080,9 +1185,17 @@ bool CPU::step()
             if (parse_modrm(c, m)) {
                 u64 v = 0;
                 if (read_rm(m, 1, v)) {
-                    if ((m.regField & 7) == 0) { write_rm(m, 1, add_flags(*this, v, 1, 1, false)); T("inc " + rmS(m, 1)); }
-                    else if ((m.regField & 7) == 1) { write_rm(m, 1, sub_flags(*this, v, 1, 1, false)); T("dec " + rmS(m, 1)); }
-                    else { c.faulted = true; c.fault = "invalid group4"; }
+                    if ((m.regField & 7) == 0) {
+                        const bool carry = cf();
+                        write_rm(m, 1, add_flags(*this, v, 1, 1, false));
+                        setf(FLAG_CF, carry);
+                        T("inc " + rmS(m, 1));
+                    } else if ((m.regField & 7) == 1) {
+                        const bool carry = cf();
+                        write_rm(m, 1, sub_flags(*this, v, 1, 1, false));
+                        setf(FLAG_CF, carry);
+                        T("dec " + rmS(m, 1));
+                    } else { c.faulted = true; c.fault = "invalid group4"; }
                 }
             }
             break;
@@ -1091,33 +1204,52 @@ bool CPU::step()
             RM m;
             if (parse_modrm(c, m)) {
                 int sub = m.regField & 7;
+                const int ps = mode64_ ? 8 : 4;
                 if (sub == 2) {
                     u64 target = 0;
-                    if (m.isReg) target = get_reg(m.regIndex, 8);
-                    else target = rm_ea(c, m);
-                    if (m.isReg) { /* value already */ } else if (!mem_.read(target, &target, 8)) { c.faulted = true; c.fault = "call deref fault"; break; }
+                    if (m.isReg) target = get_reg(m.regIndex, ps);
+                    else {
+                        target = rm_ea(c, m);
+                        if (!mem_.read(target, &target, (size_t)ps)) {
+                            c.faulted = true; c.fault = "call deref fault"; break;
+                        }
+                        if (!mode64_) target &= 0xFFFFFFFFull;
+                    }
                     push64(c.ip);
                     c.ip = target;
-                    T("call " + rmS(m, 8));
+                    T("call " + rmS(m, ps));
                     if (onCall) onCall(target);
                 } else if (sub == 4) {
                     u64 target = 0;
-                    if (m.isReg) target = get_reg(m.regIndex, 8);
-                    else if (!mem_.read(rm_ea(c, m), &target, 8)) { c.faulted = true; c.fault = "jmp deref fault"; break; }
+                    if (m.isReg) target = get_reg(m.regIndex, ps);
+                    else if (!mem_.read(rm_ea(c, m), &target, (size_t)ps)) {
+                        c.faulted = true; c.fault = "jmp deref fault"; break;
+                    }
+                    if (!mode64_) target &= 0xFFFFFFFFull;
                     c.ip = target;
-                    T("jmp " + rmS(m, 8));
+                    T("jmp " + rmS(m, ps));
                 } else if (sub == 6) {
                     u64 v = 0;
-                    if (m.isReg) v = get_reg(m.regIndex, 8);
-                    else if (!mem_.read(rm_ea(c, m), &v, 8)) { c.faulted = true; c.fault = "push deref fault"; break; }
+                    if (m.isReg) v = get_reg(m.regIndex, ps);
+                    else if (!mem_.read(rm_ea(c, m), &v, (size_t)ps)) {
+                        c.faulted = true; c.fault = "push deref fault"; break;
+                    }
                     push64(v);
-                    T("push " + rmS(m, 8));
+                    T("push " + rmS(m, ps));
                 } else {
                     u64 v = 0;
                     if (!read_rm(m, osz, v)) break;
-                    if (sub == 0) { write_rm(m, osz, add_flags(*this, v, 1, osz, false)); T("inc " + rmS(m, osz)); }
-                    else if (sub == 1) { write_rm(m, osz, sub_flags(*this, v, 1, osz, false)); T("dec " + rmS(m, osz)); }
-                    else {
+                    if (sub == 0) {
+                        const bool carry = cf();
+                        write_rm(m, osz, add_flags(*this, v, 1, osz, false));
+                        setf(FLAG_CF, carry);
+                        T("inc " + rmS(m, osz));
+                    } else if (sub == 1) {
+                        const bool carry = cf();
+                        write_rm(m, osz, sub_flags(*this, v, 1, osz, false));
+                        setf(FLAG_CF, carry);
+                        T("dec " + rmS(m, osz));
+                    } else {
                         c.faulted = true;
                         c.fault = "unsupported group5 /" + std::to_string(sub);
                     }

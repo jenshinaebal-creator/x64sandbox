@@ -14,12 +14,36 @@ namespace {
 
 using namespace emu::api;
 
+namespace {
+
+u64 next_arg_word(Machine& m, size_t& pos)
+{
+    if (m.is64()) {
+        u64 v = 0;
+        m.memory().read(pos, v);
+        pos += 8;
+        return v;
+    }
+    u32 v = 0;
+    m.memory().read(pos, v);
+    pos += 4;
+    return v;
+}
+
+} // namespace
+
 std::string format_guest_printf(Machine& m, const std::string& fmt,
                                 const std::function<u64()>& next)
 {
     enum Len { LEN_INT, LEN_HH, LEN_H, LEN_L, LEN_LL, LEN_Z, LEN_J, LEN_T, LEN_BIGL };
     std::string out;
     out.reserve(fmt.size() + 64);
+    auto next64 = [&]() -> u64 {
+        if (m.is64()) return next();
+        const u64 lo = next();
+        const u64 hi = next();
+        return lo | (hi << 32);
+    };
     size_t i = 0;
     while (i < fmt.size() && out.size() < (1u << 20)) {
         if (fmt[i] != '%') { out.push_back(fmt[i++]); continue; }
@@ -62,13 +86,16 @@ std::string format_guest_printf(Machine& m, const std::string& fmt,
         char tmp[8192];
         int n = 0;
         auto intValue = [&]() -> u64 {
-            u64 v = next();
+            u64 v = 0;
             switch (len) {
-            case LEN_HH: return v & 0xFF;
-            case LEN_H: return v & 0xFFFF;
-            case LEN_L: case LEN_LL: case LEN_Z: case LEN_J: case LEN_T: return v;
-            default: return v & 0xFFFFFFFFull;
+            case LEN_LL: v = next64(); break;
+            case LEN_Z: case LEN_J: case LEN_T: v = next(); break;
+            case LEN_HH: v = next() & 0xFF; break;
+            case LEN_H: v = next() & 0xFFFF; break;
+            case LEN_L: v = next(); break;
+            default: v = next() & 0xFFFFFFFFull; break;
             }
+            return v;
         };
         switch (conv) {
         case 'd': case 'i': {
@@ -124,7 +151,7 @@ std::string format_guest_printf(Machine& m, const std::string& fmt,
             break;
         }
         case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': {
-            u64 bits = next();
+            u64 bits = next64();
             double d = 0;
             std::memcpy(&d, &bits, 8);
             n = std::snprintf(tmp, sizeof(tmp), (spec + conv).c_str(), d);
@@ -2014,14 +2041,13 @@ void register_crt_anon(ApiRegistry& r)
          {"count", ArgKind::SizeArg}, {"format", ArgKind::AnsiString},
          {"locale", ArgKind::Pointer}, {"arglist", ArgKind::Pointer}},
         [](Machine& m, const u64* a) -> u64 {
-            size_t pos = (size_t)a[5];
-            auto next = [&m, &pos]() -> u64 {
-                u64 v = 0;
-                if (m.memory().read(pos, v)) pos += 8; else { pos += 8; return 0; }
-                return v;
-            };
-            std::string out = format_guest_printf(m, ansiArg(m, a[3], 1u << 16), next);
-            if (a[1]) write_ansi_string(m, a[1], out, out.size() + 1);
+            // x86 passes the 64-bit `options` in two stack slots; every later
+            // argument shifts by one.
+            const int k = m.is64() ? 0 : 1;
+            size_t pos = (size_t)a[5 + k];
+            auto next = [&m, &pos]() -> u64 { return next_arg_word(m, pos); };
+            std::string out = format_guest_printf(m, ansiArg(m, a[3 + k], 1u << 16), next);
+            if (a[1 + k]) write_ansi_string(m, a[1 + k], out, out.size() + 1);
             return out.size();
         });
     add("__stdio_common_vsnprintf_s",
@@ -2030,15 +2056,12 @@ void register_crt_anon(ApiRegistry& r)
          {"format", ArgKind::AnsiString}, {"locale", ArgKind::Pointer},
          {"arglist", ArgKind::Pointer}},
         [](Machine& m, const u64* a) -> u64 {
-            size_t pos = (size_t)a[6];
-            auto next = [&m, &pos]() -> u64 {
-                u64 v = 0;
-                if (m.memory().read(pos, v)) pos += 8; else { pos += 8; return 0; }
-                return v;
-            };
-            std::string out = format_guest_printf(m, ansiArg(m, a[4], 1u << 16), next);
-            size_t cap = (size_t)std::min<u64>(a[2], 1u << 20);
-            if (a[1] && cap) write_ansi_string(m, a[1], out, cap);
+            const int k = m.is64() ? 0 : 1;
+            size_t pos = (size_t)a[6 + k];
+            auto next = [&m, &pos]() -> u64 { return next_arg_word(m, pos); };
+            std::string out = format_guest_printf(m, ansiArg(m, a[4 + k], 1u << 16), next);
+            size_t cap = (size_t)std::min<u64>(a[2 + k], 1u << 20);
+            if (a[1 + k] && cap) write_ansi_string(m, a[1 + k], out, cap);
             return out.size();
         });
     add("fprintf",

@@ -14,6 +14,7 @@ public:
     void updateSnapshot(const SnapshotData& snap);
 
 private:
+    QLabel* title_ = nullptr;
     QTableWidget* table_ = nullptr;
     QLabel* flags_ = nullptr;
     QLabel* threads_ = nullptr;

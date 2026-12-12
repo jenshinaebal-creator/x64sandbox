@@ -16,6 +16,7 @@ struct SnapshotData {
     quint64 instructions = 0;
     quint64 tickMs = 0;
     int threadCount = 1;
+    bool is64 = true;
     bool running = false;
     bool faulted = false;
     bool finished = false;

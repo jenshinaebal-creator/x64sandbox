@@ -85,6 +85,11 @@ public:
     // fault or an explicit halt; lastError() then describes the stop reason.
     bool step();
 
+    // Selects the instruction-set mode: true for PE32+ (long mode), false for
+    // 32-bit PE images (compatibility mode with flat segments).
+    void setMode64(bool mode64) { mode64_ = mode64; }
+    bool mode64() const { return mode64_; }
+
     bool trace = false;
     std::function<void(const TraceEntry&)> onTrace;
     std::function<bool(u64 rip)> onApiStub;              // true when consumed
@@ -123,6 +128,7 @@ private:
     u64 seq_ = 0;
     bool halted_ = false;
     bool traceArmed_ = false;
+    bool mode64_ = true;
 };
 
 } // namespace emu

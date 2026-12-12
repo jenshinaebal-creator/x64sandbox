@@ -19,6 +19,7 @@ public:
     void clearAll();
     void setRip(quint64 rip);
     void setBreakpoints(const QSet<quint64>& breakpoints);
+    void setIs64(bool is64);
     QString filterText() const;
     void setFilterText(const QString& text);
     void goToRip();
@@ -42,5 +43,6 @@ private:
     QVector<TraceRecord> records_;
     QSet<quint64> breakpoints_;
     quint64 currentRip_ = 0;
+    int addressDigits_ = 16;
     bool rebuildQueued_ = false;
 };

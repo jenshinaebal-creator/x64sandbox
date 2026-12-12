@@ -10,6 +10,7 @@ x64sandbox_autogen/
 # Compiled sample binaries
 samples/*.exe
 samples/*.dll
+samples32/*.exe
 
 # Editors / OS
 .vscode/

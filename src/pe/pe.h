@@ -48,6 +48,10 @@ struct PeImage {
     u32 checksum = 0;
     bool hasRelocations = false;
     bool isDll = false;
+    u32 relocRva = 0;
+    u32 relocSize = 0;
+    u64 stackReserve = 0;
+    u64 stackCommit = 0;
 
     std::vector<PeSection> sections;
     std::vector<PeImport> imports;

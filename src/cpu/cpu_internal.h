@@ -125,6 +125,7 @@ struct DecodeCtx {
     std::string fault;
     bool rexPresent = false;
     u8 rex = 0;
+    bool mode64 = true;
     bool op16 = false;
     bool addr32 = false;
     u8 seg = 0; // 1 = fs, 2 = gs

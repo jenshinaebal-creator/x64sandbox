@@ -658,6 +658,7 @@ QJsonObject EmulatorWorker::machineStateJson() const
     }
     emu::MachineSnapshot s = machine_->snapshot();
     o["loaded"] = true;
+    o["arch"] = machine_->is64() ? "x64" : "x86";
     o["sample"] = QString::fromStdString(machine_->sampleWindowsPath());
     o["host_path"] = QString::fromStdString(machine_->samplePath());
     o["image_base"] = mcpHex(machine_->imageBase());
@@ -1220,18 +1221,26 @@ SnapshotData EmulatorWorker::makeSnapshot() const
     MachineSnapshot snap = machine_->snapshot();
     static const char* names[16] = {"rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi",
                                     "r8","r9","r10","r11","r12","r13","r14","r15"};
+    static const char* names32[8] = {"eax","ecx","edx","ebx","esp","ebp","esi","edi"};
     auto hv = [](quint64 v, int width) {
         return QString("0x") + QString::number(v, 16).rightJustified(width, '0').toUpper();
     };
-    for (int i = 0; i < 16; i++) {
-        s.regNames << names[i];
-        s.regValues << hv(snap.gpr[i], 16);
+    const bool is64 = machine_->is64();
+    const int abiWidth = is64 ? 16 : 8;
+    const int gprCount = is64 ? 16 : 8;
+    for (int i = 0; i < gprCount; i++) {
+        s.regNames << (is64 ? names[i] : names32[i]);
+        s.regValues << hv(snap.gpr[i], abiWidth);
     }
-    s.regNames << "rip" << "rflags" << "gs.base (TEB)" << "fs.base" << "mxcsr";
-    s.regValues << hv(snap.rip, 16) << hv(snap.rflags, 16)
-                << hv(snap.gsbase, 16) << hv(snap.fsbase, 16)
+    s.regNames << (is64 ? "rip" : "eip") << "rflags"
+               << (is64 ? "gs.base (TEB)" : "fs.base (TEB)")
+               << (is64 ? "fs.base" : "gs.base") << "mxcsr";
+    s.regValues << hv(snap.rip, abiWidth) << hv(snap.rflags, abiWidth)
+                << hv(is64 ? snap.gsbase : snap.fsbase, abiWidth)
+                << hv(is64 ? snap.fsbase : snap.gsbase, abiWidth)
                 << hv(snap.mxcsr, 8);
-    for (int i = 0; i < 16; i++) {
+    const int xmmCount = is64 ? 16 : 8;
+    for (int i = 0; i < xmmCount; i++) {
         s.regNames << QString("xmm%1").arg(i);
         s.regValues << hv(snap.xmmLo[i], 16);
     }
@@ -1252,6 +1261,7 @@ SnapshotData EmulatorWorker::makeSnapshot() const
     s.instructions = snap.instructions;
     s.tickMs = snap.tickMs;
     s.threadCount = snap.threadCount;
+    s.is64 = machine_->is64();
     s.running = snap.running;
     s.faulted = snap.faulted;
     s.finished = snap.finished;
