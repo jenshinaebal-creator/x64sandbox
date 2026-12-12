@@ -11,10 +11,13 @@
 #include <QTimer>
 #include <QVector>
 
+#include <atomic>
 #include <memory>
+#include <vector>
 
 namespace emu {
 class Machine;
+struct TraceEntry;
 }
 
 class EmulatorWorker : public QObject {
@@ -44,6 +47,7 @@ public slots:
     void setSpeedPercent(int percent);
     // Total guest instructions allowed for the current sample. 0 = unlimited.
     void setInstructionLimit(quint64 limit);
+    void traceBatchConsumed();
     void writeAllData(const QString& path, bool includeMemory, const QJsonObject& extras);
     void setAnalysisData(const QJsonObject& analysis);
     void dumpApiCall(quint64 seq, const QString& path, int argIndex,
@@ -84,6 +88,7 @@ private slots:
 
 private:
     void pumpMachine();
+    void emitTrace(std::vector<emu::TraceEntry>& trace);
     void emitSnapshot();
     SnapshotData makeSnapshot() const;
     void log(const QString& level, const QString& text);
@@ -102,6 +107,7 @@ private:
     bool running_ = false;
     bool initialized_ = false;
     bool pendingStepUpdate_ = false;
+    std::atomic<int> traceInFlight_{0};
     int speedPercent_ = 100;
     quint64 instructionLimit_ = 0;
     QSet<quint64> breakpoints_;

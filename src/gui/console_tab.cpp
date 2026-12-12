@@ -26,6 +26,9 @@ ConsoleTab::ConsoleTab(QWidget* parent) : QWidget(parent)
     view_ = new QPlainTextEdit(this);
     view_->setReadOnly(true);
     view_->setMaximumBlockCount(30000);
+    // Read-only log views must not accumulate undo history: Qt keeps removed
+    // blocks alive in the undo stack and grows without bound at high trace rates.
+    view_->setUndoRedoEnabled(false);
     view_->setLineWrapMode(QPlainTextEdit::NoWrap);
     view_->setObjectName("monoView");
     layout->addWidget(view_, 1);

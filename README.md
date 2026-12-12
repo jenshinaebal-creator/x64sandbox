@@ -308,6 +308,9 @@ samples32/        x86 test programs built with mingw-w64
   null-terminator writes after a simulated network failure. Set
   `X64SANDBOX_NO_NULL_PAGE=1` to keep it unmapped for anti-VM-sensitive
   analysis.
+- Guest memory is capped at 2 GiB by default; allocate-heavy samples stop with
+  a "guest memory limit exceeded" fault instead of taking the host down. Set
+  `X64SANDBOX_MAX_GUEST_MB=N` to raise or lower the ceiling.
 - 32-bit coverage is strongest on Win32, CRT and SSE/x87 paths. C++ STL or
   locale-heavy x86 binaries can still reach unimplemented CRT internals that the
   x64 CRT path does not touch.

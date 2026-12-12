@@ -152,6 +152,8 @@ public:
 
     // Guest memory helpers
     u64 allocGuest(u64 size, bool exec = false);
+    void setGuestMemoryLimit(u64 bytes) { guestMemoryLimit_ = bytes; }
+    u64 guestMemoryLimit() const { return guestMemoryLimit_; }
     u64 allocGuestAt(u64 addr, u64 size, bool exec = false);
     bool freeGuest(u64 addr);
     bool protectGuest(u64 addr, u64 size, u32 winProtect);
@@ -288,6 +290,7 @@ private:
     u64 arenaEnd_ = 0;
     u64 tebArenaNext_ = 0;
     bool tlsIndexAssigned_ = false;
+    u64 guestMemoryLimit_ = 2ull * 1024 * 1024 * 1024;
     std::set<std::string> loadingModules_;
     u64 stackTop_ = 0;
     u64 stackLow_ = 0;

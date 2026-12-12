@@ -1511,6 +1511,36 @@ QJsonObject EmulatorWorker::mcpCall(const QString& tool, const QJsonObject& args
     return result;
 }
 
+void EmulatorWorker::emitTrace(std::vector<emu::TraceEntry>& trace)
+{
+    if (trace.empty()) return;
+    // Never queue more than one trace batch in the GUI event loop. At high
+    // instruction rates the renderer is slower than the emulator; unbounded
+    // queued batches used to grow to multiple GB and drop the disassembly.
+    constexpr size_t kMaxBatch = 20000;
+    const size_t begin = trace.size() > kMaxBatch ? trace.size() - kMaxBatch : 0;
+    if (traceInFlight_.fetch_add(1) != 0) {
+        traceInFlight_--;
+        return; // GUI is behind: sample, do not accumulate
+    }
+    QVector<TraceRecord> out;
+    out.reserve((int)(trace.size() - begin));
+    for (size_t i = begin; i < trace.size(); i++) {
+        TraceRecord r;
+        r.seq = trace[i].seq;
+        r.rip = trace[i].rip;
+        r.text = QString::fromStdString(trace[i].text);
+        out.push_back(std::move(r));
+    }
+    emit traceBatch(out);
+}
+
+void EmulatorWorker::traceBatchConsumed()
+{
+    int pending = traceInFlight_.load();
+    if (pending > 0) traceInFlight_--;
+}
+
 void EmulatorWorker::onTick()
 {
     if (!machine_) return;
@@ -1562,18 +1592,7 @@ void EmulatorWorker::onTick()
     if (now - lastTraceMs_ >= 60) {
         lastTraceMs_ = now;
         auto trace = machine_->takeTrace();
-        if (!trace.empty()) {
-            QVector<TraceRecord> out;
-            out.reserve((int)trace.size());
-            for (auto& t : trace) {
-                TraceRecord r;
-                r.seq = t.seq;
-                r.rip = t.rip;
-                r.text = QString::fromStdString(t.text);
-                out.push_back(std::move(r));
-            }
-            emit traceBatch(out);
-        }
+        emitTrace(trace);
         for (const std::string& n : machine_->takeNotices())
             log("net", QString::fromStdString(n));
         auto calls = machine_->takeApiCalls();
@@ -1617,18 +1636,7 @@ void EmulatorWorker::pumpMachine()
 {
     qint64 now = QDateTime::currentMSecsSinceEpoch();
     auto trace = machine_->takeTrace();
-    if (!trace.empty()) {
-        QVector<TraceRecord> out;
-        out.reserve((int)trace.size());
-        for (auto& t : trace) {
-            TraceRecord r;
-            r.seq = t.seq;
-            r.rip = t.rip;
-            r.text = QString::fromStdString(t.text);
-            out.push_back(std::move(r));
-        }
-        emit traceBatch(out);
-    }
+    emitTrace(trace);
     auto calls = machine_->takeApiCalls();
     if (!calls.empty()) {
         QVector<ApiRecord> out;

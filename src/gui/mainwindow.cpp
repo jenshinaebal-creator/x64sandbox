@@ -701,6 +701,9 @@ void MainWindow::onTraces(const QVector<TraceRecord>& records)
 {
     for (const TraceRecord& record : records) traceQueue_.push_back(record);
     if (traceQueue_.size() > 60000) traceQueue_.remove(0, 30000);
+    if (worker_) {
+        QMetaObject::invokeMethod(worker_, "traceBatchConsumed", Qt::QueuedConnection);
+    }
 }
 
 void MainWindow::onApis(const QVector<ApiRecord>& records)

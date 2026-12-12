@@ -85,6 +85,10 @@ std::string ordinalImportName(const std::string& module, u16 ordinal)
 
 Machine::Machine() : cpu_(mem_)
 {
+    if (const char* mb = std::getenv("X64SANDBOX_MAX_GUEST_MB")) {
+        const u64 v = std::strtoull(mb, nullptr, 0);
+        if (v) guestMemoryLimit_ = v * 1024 * 1024;
+    }
     cpu_.onTrace = [this](const TraceEntry& e) {
         if (traceBuf_.size() >= 250000) {
             traceBuf_.erase(traceBuf_.begin(), traceBuf_.begin() + 125000);
@@ -1119,6 +1123,8 @@ void Machine::setupMainStackAndEntry()
 u64 Machine::allocGuest(u64 size, bool exec)
 {
     if (size == 0) size = PAGE_SIZE;
+    const u64 rounded = (size + PAGE_SIZE - 1) & PAGE_MASK;
+    if (mem_.bytes_allocated() + rounded > guestMemoryLimit_) return 0;
     u8 perm = exec ? PERM_RWX : PERM_RW;
     const u64 hi = is64_ ? 0x00007FF000000000ull : 0x000000007FFF0000ull;
     auto va = mem_.alloc(size, 0x0000000002000000ull, hi, perm);
@@ -1130,6 +1136,8 @@ u64 Machine::allocGuest(u64 size, bool exec)
 u64 Machine::allocGuestAt(u64 addr, u64 size, bool exec)
 {
     if (size == 0) size = PAGE_SIZE;
+    const u64 rounded = (size + PAGE_SIZE - 1) & PAGE_MASK;
+    if (mem_.bytes_allocated() + rounded > guestMemoryLimit_) return 0;
     u8 perm = exec ? PERM_RWX : PERM_RW;
     if (!mem_.alloc_at(addr, size, perm)) return 0;
     allocs_[addr] = (size + PAGE_SIZE - 1) & PAGE_MASK;
@@ -1515,7 +1523,15 @@ void Machine::runSlice(int budget)
         if (switchPending_) switchThread();
         else if (instrSinceSwitch_ > 50000 && threads_.size() > 1) switchThread();
         if (finished_ || faulted_) return;
-        if ((cpu_.seq() & 0xFFFF) == 0) updateKuser();
+        if ((cpu_.seq() & 0xFFFF) == 0) {
+            updateKuser();
+            if (mem_.bytes_allocated() > guestMemoryLimit_) {
+                faulted_ = true;
+                error_ = "guest memory limit exceeded (" +
+                         std::to_string(guestMemoryLimit_ / (1024 * 1024)) + " MiB)";
+                return;
+            }
+        }
     }
 }
 
