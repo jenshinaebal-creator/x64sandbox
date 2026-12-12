@@ -1,13 +1,18 @@
 #include "gui/apicalls_tab.h"
 
+#include <QAction>
 #include <QClipboard>
 #include <QColor>
+#include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QFont>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QTableWidget>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -29,9 +34,12 @@ ApiCallsTab::ApiCallsTab(QWidget* parent) : QWidget(parent)
         });
     });
     bar->addWidget(filter_, 1);
-    auto* clear = new QLabel("Double-click a row to copy it.", this);
+    auto* clear = new QLabel("Right-click a row to copy or dump its arguments.", this);
     clear->setObjectName("hintLabel");
     bar->addWidget(clear);
+    status_ = new QLabel(QString(), this);
+    status_->setObjectName("hintLabel");
+    bar->addWidget(status_);
     count_ = new QLabel("0 calls", this);
     bar->addWidget(count_);
     layout->addLayout(bar);
@@ -62,7 +70,121 @@ ApiCallsTab::ApiCallsTab(QWidget* parent) : QWidget(parent)
                                 table_->item(row, 6)->text());
         QGuiApplication::clipboard()->setText(line);
     });
+    table_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(table_, &QTableWidget::customContextMenuRequested, this,
+            &ApiCallsTab::showContextMenu);
     layout->addWidget(table_, 1);
+}
+
+void ApiCallsTab::setArgProvider(std::function<QVector<ApiArgView>(quint64)> provider)
+{
+    argProvider_ = std::move(provider);
+}
+
+void ApiCallsTab::setDumpResult(const QString& path, bool ok, const QString& error)
+{
+    if (!status_) return;
+    if (ok) {
+        status_->setText("dumped " + QFileInfo(path).fileName() + " — " + error);
+        status_->setStyleSheet("color:#98c379;");
+    } else {
+        status_->setText("dump failed: " + error);
+        status_->setStyleSheet("color:#e06c75;");
+    }
+}
+
+void ApiCallsTab::setFilterText(const QString& text)
+{
+    filter_->setText(text);
+}
+
+QString ApiCallsTab::rowCallText(int row) const
+{
+    auto* module = table_->item(row, 3);
+    auto* name = table_->item(row, 4);
+    auto* args = table_->item(row, 5);
+    auto* ret = table_->item(row, 6);
+    return QString("%1!%2 %3 -> %4")
+        .arg(module ? module->text() : QString(),
+             name ? name->text() : QString(),
+             args ? args->text() : QString(),
+             ret ? ret->text() : QString());
+}
+
+QString ApiCallsTab::rowArgsText(int row) const
+{
+    auto* args = table_->item(row, 5);
+    return args ? args->text() : QString();
+}
+
+void ApiCallsTab::requestDump(int row, int argIndex, bool includeBinary)
+{
+    const quint64 seq = table_->item(row, 0)->text().toULongLong();
+    const QString name = table_->item(row, 4) ? table_->item(row, 4)->text() : QString();
+
+    QString suggested = QDir::homePath() + QString("/api_%1_%2.txt").arg(seq).arg(name);
+    QString path = QFileDialog::getSaveFileName(
+        this, "Dump API call", suggested, "Text report (*.txt);;All files (*)");
+    if (path.isEmpty()) return;
+
+    status_->setStyleSheet("color:#e5c07b;");
+    status_->setText("dumping...");
+    emit dumpRequested(seq, path, argIndex, includeBinary);
+}
+
+QMenu* ApiCallsTab::buildContextMenu(int row)
+{
+    if (row < 0 || !table_->item(row, 0)) return nullptr;
+
+    const quint64 seq = table_->item(row, 0)->text().toULongLong();
+    QMenu* menu = new QMenu(this);
+
+    QAction* copyCall = menu->addAction("Copy call");
+    connect(copyCall, &QAction::triggered, this, [this, row] {
+        QGuiApplication::clipboard()->setText(rowCallText(row));
+    });
+    QAction* copyArgs = menu->addAction("Copy arguments");
+    connect(copyArgs, &QAction::triggered, this, [this, row] {
+        QGuiApplication::clipboard()->setText(rowArgsText(row));
+    });
+
+    menu->addSeparator();
+    QAction* dumpAll = menu->addAction("Dump call + argument memory...");
+    connect(dumpAll, &QAction::triggered, this, [this, row] {
+        requestDump(row, -1, true);
+    });
+    QAction* dumpText = menu->addAction("Dump arguments as text only...");
+    connect(dumpText, &QAction::triggered, this, [this, row] {
+        requestDump(row, -1, false);
+    });
+
+    QVector<ApiArgView> view;
+    if (argProvider_) view = argProvider_(seq);
+    if (view.isEmpty()) return menu;
+
+    menu->addSeparator();
+    QMenu* perArg = menu->addMenu("Dump one argument");
+    for (int i = 0; i < view.size(); i++) {
+        const ApiArgView& a = view[i];
+        QString label = QString("arg%1  %2  (%3)").arg(i).arg(a.name, a.kind);
+        if (!a.hint.isEmpty()) label += "  " + a.hint;
+        else if (a.target) label += QString("  %1, %2 bytes").arg(a.target, 0, 16).arg(a.size);
+        QAction* act = perArg->addAction(label);
+        act->setEnabled(a.target != 0);
+        connect(act, &QAction::triggered, this, [this, row, i] {
+            requestDump(row, i, true);
+        });
+    }
+    return menu;
+}
+
+void ApiCallsTab::showContextMenu(const QPoint& pos)
+{
+    const int row = table_->rowAt(pos.y());
+    QMenu* menu = buildContextMenu(row);
+    if (!menu) return;
+    menu->exec(table_->viewport()->mapToGlobal(pos));
+    menu->deleteLater();
 }
 
 bool ApiCallsTab::matches(const ApiRecord& r) const

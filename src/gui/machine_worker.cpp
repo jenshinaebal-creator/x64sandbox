@@ -4,6 +4,7 @@
 
 #include <QDateTime>
 #include <QElapsedTimer>
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -13,6 +14,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
+#include <utility>
 
 using namespace emu;
 
@@ -66,6 +69,9 @@ void EmulatorWorker::loadFile(const QString& path)
                  .arg(machine_->image().sizeOfImage, 0, 16)
                  .arg(machine_->image().imports.size())
                  .arg(machine_->image().tlsCallbacks.size()));
+    installBreakpointCheck();
+    emit sampleLoaded(path, machine_->imageBase(), machine_->entryPoint(),
+                      machine_->image().sizeOfImage);
     emit loaded(QString("%1  |  base 0x%2  |  entry 0x%3")
                     .arg(path)
                     .arg(machine_->imageBase(), 0, 16)
@@ -87,21 +93,286 @@ void EmulatorWorker::setRunning(bool running)
     }
     bool was = running_;
     running_ = running;
+    if (running_ && machine_->breakHit()) {
+        // Resume from a breakpoint by executing the parked instruction with the
+        // predicate lifted, so continuation never re-traps on the same address.
+        runIgnoringBreakpoints(1);
+    }
+    machine_->clearBreakHit();
     if (was != running_) log("info", running_ ? "execution resumed" : "execution paused");
     emit stateChanged(running_);
+}
+
+void EmulatorWorker::setBreakpoints(const QVector<quint64>& addresses)
+{
+    breakpoints_.clear();
+    for (quint64 address : addresses)
+        if (address) breakpoints_.insert(address);
+    installBreakpointCheck();
+    log("info", QString("breakpoints armed: %1").arg(breakpoints_.size()));
+}
+
+void EmulatorWorker::setSpeedPercent(int percent)
+{
+    speedPercent_ = std::clamp(percent, 5, 800);
+    log("info", QString("emulation speed: %1%").arg(speedPercent_));
+}
+
+void EmulatorWorker::installBreakpointCheck()
+{
+    if (!machine_) return;
+    if (breakpoints_.isEmpty()) {
+        machine_->setBreakpointCheck(nullptr);
+        return;
+    }
+    machine_->setBreakpointCheck([this](quint64 rip) {
+        return breakpoints_.contains(rip);
+    });
+}
+
+void EmulatorWorker::runIgnoringBreakpoints(int count)
+{
+    if (!machine_) return;
+    machine_->clearBreakHit();
+    machine_->setBreakpointCheck(nullptr);
+    machine_->runSlice(std::max(1, count));
+    installBreakpointCheck();
 }
 
 void EmulatorWorker::stepOnce()
 {
     if (!machine_ || running_) return;
     if (machine_->faulted() || machine_->finished()) return;
-    machine_->runSlice(1);
+    runIgnoringBreakpoints(1);
     pumpMachine();
 }
 
 void EmulatorWorker::requestSnapshot()
 {
     emitSnapshot();
+}
+
+
+namespace {
+
+// How far to chase pointers inside a dumped argument. Two levels covers the
+// common shape: a struct that holds pointers to its own buffers.
+constexpr int kApiDumpDepth = 2;
+constexpr quint64 kApiDumpChunk = 0x10000; // bytes resolved per pointer
+constexpr int kApiDumpPreview = 256;       // bytes shown inline in the report
+
+QString hexq(quint64 v)
+{
+    return QString("0x%1").arg(v, 16, 16, QChar('0'));
+}
+
+quint64 readableRun(emu::Machine& m, quint64 addr)
+{
+    quint64 n = 0;
+    while (n < kApiDumpChunk && (m.memory().perm_at(addr + n) & emu::PERM_READ)) n++;
+    return n;
+}
+
+QByteArray readGuest(emu::Machine& m, quint64 addr, quint64 len)
+{
+    QByteArray out;
+    if (!len) return out;
+    out.resize((int)len);
+    if (!m.memory().read(addr, out.data(), (size_t)len)) out.clear();
+    return out;
+}
+
+void appendHexDump(QByteArray& text, quint64 base, const QByteArray& data, int limit)
+{
+    int n = std::min<int>(limit, data.size());
+    for (int off = 0; off < n; off += 16) {
+        text += QString("    %1  ").arg(hexq(base + (quint64)off)).toUtf8();
+        QString hex, ascii;
+        for (int i = 0; i < 16; i++) {
+            if (off + i < n) {
+                unsigned char c = (unsigned char)data[off + i];
+                hex += QString("%1 ").arg(c, 2, 16, QChar('0')).toUpper();
+                ascii += (c >= 0x20 && c < 0x7F) ? QChar(c) : QChar('.');
+            } else {
+                hex += "   ";
+                ascii += ' ';
+            }
+        }
+        text += hex.toUtf8();
+        text += " |";
+        text += ascii.toUtf8();
+        text += "|\n";
+    }
+    if (data.size() > n) text += QString("    ... %1 more bytes\n").arg(data.size() - n).toUtf8();
+}
+
+QString printableHint(const QByteArray& data)
+{
+    QString text;
+    bool ok = true;
+    for (char ch : data) {
+        unsigned char c = (unsigned char)ch;
+        if (c == 0) break;
+        if (c < 0x20 || c >= 0x7F) { ok = false; break; }
+        text += QChar(c);
+    }
+    if (ok && text.size() >= 3) return "\"" + text + "\"";
+    return {};
+}
+
+} // namespace
+
+QString EmulatorWorker::describeApiCall(quint64 seq)
+{
+    QJsonArray arr;
+    if (!machine_) return QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact));
+
+    std::vector<emu::ApiArgInfo> args;
+    if (!machine_->apiCallArgs(seq, args))
+        return QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact));
+
+    for (const emu::ApiArgInfo& a : args) {
+        QJsonObject o;
+        o["name"] = QString::fromLatin1(a.name ? a.name : "");
+        o["kind"] = QString::fromLatin1(emu::arg_kind_name(a.kind));
+        o["value"] = hexq(a.value);
+        o["target"] = a.target ? hexq(a.target) : QString();
+        o["size"] = (double)a.size;
+        if (a.target && a.size) {
+            QString hint = printableHint(
+                readGuest(*machine_, a.target, std::min<quint64>((quint64)a.size, 64)));
+            if (!hint.isEmpty()) o["hint"] = hint;
+        }
+        arr.append(o);
+    }
+    return QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact));
+}
+
+void EmulatorWorker::dumpApiCall(quint64 seq, const QString& path, int argIndex,
+                                 bool includeBinary)
+{
+    auto fail = [&](const QString& why) {
+        lastApiDumpMessage_.clear();
+        lastApiDumpError_ = why;
+        emit apiDumpReady(path, false, why);
+    };
+    if (!machine_) return fail("no sample loaded");
+    emu::ApiCallRecord rec;
+    if (!machine_->apiCallBySeq(seq, rec)) return fail("call is no longer in the log");
+    std::vector<emu::ApiArgInfo> args;
+    if (!machine_->apiCallArgs(seq, args)) return fail("no captured arguments for this call");
+
+    QFileInfo info(path);
+    QDir dir = info.absoluteDir();
+    const QString stem = info.completeBaseName();
+
+    QByteArray report;
+    report += "; x64sandbox API call dump\n";
+    report += QString("; sample     : %1\n").arg(QString::fromStdString(machine_->samplePath())).toUtf8();
+    report += QString("; seq        : %1   tick %2   tid %3\n")
+                  .arg(rec.seq).arg(rec.tick).arg(rec.threadId).toUtf8();
+    report += QString("; call       : %1!%2\n")
+                  .arg(QString::fromStdString(rec.module),
+                       QString::fromStdString(rec.name)).toUtf8();
+    report += QString("; args       : %1\n").arg(QString::fromStdString(rec.args)).toUtf8();
+    report += QString("; return     : %1\n\n").arg(QString::fromStdString(rec.resultText)).toUtf8();
+
+    int written = 0;
+    int failures = 0;
+
+    // Writes one resolved pointer to a .bin and appends an inline preview.
+    // std::function so the node can recurse into itself.
+    std::function<void(const emu::ApiArgInfo&, quint64, quint64, int, int, int)> dumpNode;
+    dumpNode = [&](const emu::ApiArgInfo& a, quint64 addr, quint64 size,
+                   int index, int depth, int ordinal) -> void {
+        quint64 run = readableRun(*machine_, addr);
+        // An argument with no declared length still gets a bounded peek, so a
+        // stack pointer cannot drag the whole stack into a .bin.
+        quint64 len = size ? std::min<quint64>(size, run ? run : size)
+                           : std::min<quint64>(run, 0x1000);
+        len = std::min<quint64>(len, kApiDumpChunk);
+        QByteArray data = readGuest(*machine_, addr, len);
+        if (data.isEmpty()) { failures++; return; }
+
+        if (includeBinary) {
+            QString file = depth == 0
+                ? QString("%1_arg%2.bin").arg(stem).arg(index)
+                : QString("%1_arg%2_%3.bin").arg(stem).arg(index).arg(ordinal);
+            QFile out(dir.filePath(file));
+            if (!out.open(QIODevice::WriteOnly)) {
+                report += QString("    ! cannot write %1: %2\n").arg(file, out.errorString()).toUtf8();
+                failures++;
+                return;
+            }
+            out.write(data);
+            out.close();
+            written++;
+            report += QString("    -> %1 (%2 bytes)\n")
+                          .arg(dir.filePath(file)).arg(data.size()).toUtf8();
+        }
+        appendHexDump(report, addr, data, kApiDumpPreview);
+
+        if (depth + 1 >= kApiDumpDepth || data.size() < 8) return;
+        // Follow pointer-looking words inside the object. Alignment and a
+        // canonical-address window keep stray ASCII and length fields out.
+        int followed = 0;
+        int words = std::min<int>(data.size() / 8, 64);
+        for (int w = 0; w < words && followed < 4; w++) {
+            quint64 v = 0;
+            std::memcpy(&v, data.constData() + w * 8, 8);
+            if (v < 0x10000 || v >= 0x7FFF00000000ull) continue;
+            if (v & 7) continue;
+            if (readableRun(*machine_, v) < 32) continue;
+            report += QString("    [%1+0x%2] -> %3\n")
+                          .arg(a.name ? a.name : "arg")
+                          .arg(w * 8, 0, 16).arg(hexq(v)).toUtf8();
+            dumpNode(a, v, 0x1000, index, depth + 1, ++followed);
+        }
+    };
+
+    for (int i = 0; i < (int)args.size(); i++) {
+        if (argIndex >= 0 && i != argIndex) continue;
+        const emu::ApiArgInfo& a = args[i];
+        report += QString("[arg%1] %2  kind=%3  value=%4")
+                      .arg(i)
+                      .arg(QString::fromLatin1(a.name ? a.name : ""),
+                           QString::fromLatin1(emu::arg_kind_name(a.kind)),
+                           hexq(a.value)).toUtf8();
+        if (a.target) {
+            QString shown = a.size > kApiDumpChunk
+                                ? QString("0x%1 (clamped to 0x%2)").arg(a.size, 0, 16).arg(kApiDumpChunk, 0, 16)
+                                : QString::number(a.size);
+            report += QString("  target=%1  size=%2").arg(hexq(a.target), shown).toUtf8();
+        }
+        report += "\n";
+        if (!a.target) {
+            report += "    (not a pointer)\n\n";
+            continue;
+        }
+        QByteArray head = readGuest(*machine_, a.target,
+                                    std::min<quint64>((quint64)a.size, 96));
+        QString hint = printableHint(head);
+        if (!hint.isEmpty()) report += "    " + hint.toUtf8() + "\n";
+        dumpNode(a, a.target, a.size, i, 0, 0);
+        report += "\n";
+    }
+
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) {
+        lastApiDumpMessage_.clear();
+        lastApiDumpError_ = f.errorString();
+        emit apiDumpReady(path, false, f.errorString());
+        return;
+    }
+    f.write(report);
+    f.close();
+
+    QString msg = QString("dumped %1 argument(s), %2 binary file(s)").arg(args.size()).arg(written);
+    if (failures) msg += QString(", %1 unreadable").arg(failures);
+    log("ok", msg + " -> " + path);
+    lastApiDumpMessage_ = msg;
+    lastApiDumpError_.clear();
+    emit apiDumpReady(path, true, msg);
 }
 
 void EmulatorWorker::requestDump(const QString& path)
@@ -229,20 +500,68 @@ void EmulatorWorker::requestMemoryRead(quint64 addr, int len)
     emit memoryReadReady(addr, data);
 }
 
+QVector<MemoryRegionInfo> EmulatorWorker::memoryRegions() const
+{
+    QVector<MemoryRegionInfo> out;
+    if (!machine_) return out;
+
+    auto pages = machine_->memory().pages();
+    std::sort(pages.begin(), pages.end(),
+              [](const std::pair<emu::u64, emu::u8>& a,
+                 const std::pair<emu::u64, emu::u8>& b) {
+                  return a.first < b.first;
+              });
+
+    auto winProtect = [](emu::u8 perm) -> quint64 {
+        const bool r = (perm & emu::PERM_READ) != 0;
+        const bool w = (perm & emu::PERM_WRITE) != 0;
+        const bool x = (perm & emu::PERM_EXEC) != 0;
+        if (x && w) return 0x40; // PAGE_EXECUTE_READWRITE
+        if (x && r) return 0x20; // PAGE_EXECUTE_READ
+        if (x) return 0x10;      // PAGE_EXECUTE
+        if (w) return 0x04;      // PAGE_READWRITE
+        if (r) return 0x02;      // PAGE_READONLY
+        return 0x01;             // PAGE_NOACCESS
+    };
+
+    bool open = false;
+    quint64 start = 0;
+    quint64 size = 0;
+    emu::u8 perm = 0;
+    for (const auto& page : pages) {
+        // Memory::pages() keys are page-aligned byte addresses already.
+        const quint64 addr = page.first;
+        if (open && page.second == perm && addr == start + size) {
+            size += emu::PAGE_SIZE;
+            continue;
+        }
+        if (open) {
+            MemoryRegionInfo region;
+            region.base = start;
+            region.size = size;
+            region.protect = winProtect(perm);
+            region.executable = (perm & emu::PERM_EXEC) != 0;
+            out.push_back(region);
+        }
+        open = true;
+        start = addr;
+        size = emu::PAGE_SIZE;
+        perm = page.second;
+    }
+    if (open) {
+        MemoryRegionInfo region;
+        region.base = start;
+        region.size = size;
+        region.protect = winProtect(perm);
+        region.executable = (perm & emu::PERM_EXEC) != 0;
+        out.push_back(region);
+    }
+    return out;
+}
+
 void EmulatorWorker::requestMemoryMap()
 {
-    if (!machine_) return;
-    QVector<MemoryRegionInfo> out;
-    for (auto& kv : machine_->allocationsSnapshot()) {
-        MemoryRegionInfo r;
-        r.base = kv.first;
-        r.size = kv.second;
-        out.push_back(r);
-    }
-    std::sort(out.begin(), out.end(), [](const MemoryRegionInfo& a, const MemoryRegionInfo& b) {
-        return a.base < b.base;
-    });
-    emit memoryMapReady(out);
+    emit memoryMapReady(memoryRegions());
 }
 
 
@@ -410,6 +729,8 @@ QJsonObject EmulatorWorker::mcpTool(const QString& tool, const QJsonObject& args
     if (tool == "run") {
         if (machine_->faulted() || machine_->finished())
             return mcpErr("machine is stopped; load or reload a sample");
+        if (machine_->breakHit()) runIgnoringBreakpoints(1);
+        machine_->clearBreakHit();
         running_ = true;
         emit stateChanged(true);
         log("info", "MCP: execution resumed");
@@ -426,7 +747,7 @@ QJsonObject EmulatorWorker::mcpTool(const QString& tool, const QJsonObject& args
     if (tool == "step") {
         if (running_) return mcpErr("pause the machine before stepping");
         qint64 count = std::clamp<qint64>(mcpInt(args, "count", 1), 1, 2000000);
-        machine_->runSlice((int)count);
+        runIgnoringBreakpoints((int)count);
         pumpMachine();
         return mcpOk(machineStateJson());
     }
@@ -437,6 +758,8 @@ QJsonObject EmulatorWorker::mcpTool(const QString& tool, const QJsonObject& args
         qint64 budget = std::clamp<qint64>(mcpInt(args, "max_instructions", 5000000), 1, 200000000);
         bool hit = false;
         qint64 done = 0;
+        machine_->setBreakpointCheck(nullptr);
+        machine_->clearBreakHit();
         while (done < budget) {
             if (machine_->cpu().r.rip == target) { hit = true; break; }
             if (machine_->faulted() || machine_->finished()) break;
@@ -444,6 +767,7 @@ QJsonObject EmulatorWorker::mcpTool(const QString& tool, const QJsonObject& args
             machine_->runSlice(chunk);
             done += chunk;
         }
+        installBreakpointCheck();
         pumpMachine();
         QJsonObject r = machineStateJson();
         r["hit"] = hit;
@@ -478,13 +802,13 @@ QJsonObject EmulatorWorker::mcpTool(const QString& tool, const QJsonObject& args
     }
 
     if (tool == "memory_map") {
-        auto allocs = machine_->allocationsSnapshot();
         QJsonArray arr;
-        for (auto& kv : allocs) {
+        for (const MemoryRegionInfo& region : memoryRegions()) {
             QJsonObject r;
-            r["base"] = mcpHex(kv.first);
-            r["size"] = (double)kv.second;
-            r["protect"] = mcpHex(machine_->protectOfGuest(kv.first));
+            r["base"] = mcpHex(region.base);
+            r["size"] = (double)region.size;
+            r["protect"] = mcpHex(region.protect);
+            r["executable"] = region.executable;
             arr.append(r);
         }
         return mcpOk(QJsonObject{{"regions", arr}});
@@ -544,6 +868,26 @@ QJsonObject EmulatorWorker::mcpTool(const QString& tool, const QJsonObject& args
             arr.append(r);
         }
         return mcpOk(QJsonObject{{"calls", arr}});
+    }
+
+    if (tool == "api_call_args") {
+        quint64 seq = (quint64)mcpInt(args, "seq", 0);
+        QJsonObject o;
+        o["args"] = QJsonDocument::fromJson(describeApiCall(seq).toUtf8()).array();
+        return mcpOk(o);
+    }
+
+    if (tool == "dump_api_call") {
+        quint64 seq = (quint64)mcpInt(args, "seq", 0);
+        QString path = mcpStr(args, "path");
+        if (path.isEmpty()) return mcpErr("path is required");
+        int argIndex = (int)mcpInt(args, "arg_index", -1);
+        bool binary = args.contains("include_binary")
+                          ? args.value("include_binary").toBool()
+                          : true;
+        dumpApiCall(seq, path, argIndex, binary);
+        if (!lastApiDumpError_.isEmpty()) return mcpErr(lastApiDumpError_);
+        return mcpOk(QJsonObject{{"path", path}, {"summary", lastApiDumpMessage_}});
     }
 
     if (tool == "disassembly") {
@@ -669,6 +1013,30 @@ QJsonObject EmulatorWorker::mcpTool(const QString& tool, const QJsonObject& args
         return mcpOk(QJsonObject{{"handle", mcpHex(handle)}, {"tid", (int)tid}});
     }
 
+    if (tool == "breakpoints") {
+        QJsonArray arr;
+        for (quint64 address : breakpoints_)
+            arr.append(mcpHex(address));
+        return mcpOk(QJsonObject{{"breakpoints", arr}});
+    }
+
+    if (tool == "set_breakpoints") {
+        QVector<quint64> armed;
+        const QJsonArray arr = args.value("addresses").toArray();
+        for (const QJsonValue& value : arr) {
+            if (value.isString()) {
+                bool ok = false;
+                const quint64 address = value.toString().toULongLong(&ok, 0);
+                if (ok && address) armed.push_back(address);
+            } else if (value.isDouble()) {
+                const quint64 address = (quint64)value.toDouble();
+                if (address) armed.push_back(address);
+            }
+        }
+        setBreakpoints(armed);
+        return mcpOk(QJsonObject{{"armed", armed.size()}});
+    }
+
     if (tool == "console_log") {
         int limit = (int)std::clamp<qint64>(mcpInt(args, "limit", 200), 1, 4000);
         QString filter = mcpStr(args, "filter");
@@ -700,12 +1068,20 @@ void EmulatorWorker::onTick()
     qint64 now = QDateTime::currentMSecsSinceEpoch();
 
     if (running_) {
-        machine_->runSlice(120000);
+        const int budget = std::clamp(120000 * speedPercent_ / 100, 500, 2000000);
+        machine_->runSlice(budget);
         // Drain network notices before the exit line so the console reads in
         // the order things actually happened.
         for (const std::string& n : machine_->takeNotices())
             log("net", QString::fromStdString(n));
-        if (machine_->faulted()) {
+        if (machine_->breakHit()) {
+            running_ = false;
+            log("info", QString("breakpoint hit at 0x%1")
+                            .arg(machine_->breakRip(), 16, 16, QChar('0')));
+            emit stateChanged(false);
+            emit breakpointHit(machine_->breakRip());
+            pumpMachine();
+        } else if (machine_->faulted()) {
             running_ = false;
             log("error", "execution fault: " + QString::fromStdString(machine_->error()));
             emit stateChanged(false);

@@ -56,7 +56,10 @@ Command line:
 - **API Calls** — every intercepted Win32/NT call with plaintext arguments
   (strings resolved, handles described, buffers shown as hex + ASCII plus a
   quoted plaintext string when the buffer contains one) and the return value.
-  Unimplemented imports are visibly marked.
+  Unimplemented imports are visibly marked. Right-click a row for a menu that
+  copies the call, or dumps the arguments and what they point at: a `.txt`
+  report with per-argument hex previews plus one `.bin` per resolved pointer,
+  following one nested level so a struct's own pointers come along too.
 - **Console** — timestamped runtime log: sample loading, mapped image details,
   execution state, faults, sandbox file operations, unimplemented API warnings
   and MCP activity.
@@ -130,10 +133,23 @@ A typical client entry (Claude Desktop, Cursor, etc.):
 
 Tools exposed to the model: `load_sample`, `state`, `registers`, `run`,
 `pause`, `step`, `run_until`, `read_memory`, `write_memory`, `memory_map`,
-`modules`, `strings`, `api_calls`, `disassembly`, `list_files`, `read_file`,
-`write_file`, `delete_file`, `dump_memory`, `set_register`, `allocate_memory`,
-`protect_memory`, `create_thread`, `console_log`. Reads and writes go through
-the same worker thread as the GUI, so the model drives the live sandbox.
+`modules`, `strings`, `api_calls`, `api_call_args`, `dump_api_call`,
+`disassembly`, `list_files`, `read_file`, `write_file`, `delete_file`,
+`dump_memory`, `set_register`, `allocate_memory`, `protect_memory`,
+`create_thread`, `console_log`. Reads and writes go through the same worker
+thread as the GUI, so the model drives the live sandbox.
+
+`api_call_args` resolves one logged call against current guest memory (name,
+kind, raw value, pointer target, size). `dump_api_call` writes the same
+information as a `.txt` report plus one `.bin` per resolved pointer, which is
+the same output the GUI context menu produces:
+
+```bash
+curl -s -X POST http://127.0.0.1:8765/mcp -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"dump_api_call",
+        "arguments":{"seq":25,"path":"/tmp/api_25.txt"}}}'
+```
 
 Quick check with curl:
 
@@ -260,3 +276,50 @@ samples/          small test programs built with mingw-w64
   adapter list, and a summary message box.
 - `xlat.exe` — SALC (`0xD6`) and XLAT (`0xD7`), exit code `0x0F` when all four
   checks pass.
+
+## Analysis UI, threading and breakpoints
+
+The bench runs three cooperating pipelines instead of one serial loop:
+
+- **Emulation thread** — owns the `Machine`, executes slices, services the MCP
+  bridge, drains trace/API records and answers snapshot requests.
+- **Update/analysis thread** — an `UpdateWorker` hashes the sample, parses PE
+  sections and entropy, extracts IOCs (URLs, domains, IPv4/IPv6, email,
+  registry keys, paths, mutexes), and aggregates API call frequency. It only
+  consumes copies of finished records and never touches guest memory.
+- **Render pipeline** — worker signals land in bounded queues and are flushed by
+  a 16 ms frame timer, so emulation speed never dictates repaint frequency.
+  The execution-coverage heatmap rasterizes on a `QThreadPool` worker and the
+  GUI thread only blits the finished image.
+
+UI features:
+
+- **Analysis tab** — sample hashes/size/entropy/machine/sections, executed-code
+  heatmap, top API call frequency with share, and an indicator table with CSV
+  export.
+- **Breakpoints** — double-click a disassembly line or press `Ctrl+B` at RIP.
+  Execution parks *before* the instruction at the address. Breakpoints are
+  persisted per sample and can also be armed over MCP with `set_breakpoints`
+  and inspected with `breakpoints`.
+- **Memory map tab** — page-accurate guest regions with decoded Win32
+  protection, executable highlighting, filtering, and jump-to-memory.
+- **Command palette** — `Ctrl+K`, fuzzy search over every action and tab.
+- **Quick filter** — one toolbar field drives the Disassembly, Strings and API
+  Calls views; each view also keeps its own local filter.
+- **Execution speed** — toolbar selector from 5% to 800% of the default
+  instruction budget per tick.
+- **Reports** — `Ctrl+E` exports a Markdown report; the File menu also writes a
+  JSON snapshot containing hashes, IOCs, API frequency, interesting strings
+  and the memory map.
+- **Themes** — dark and light stylesheets, persisted in `QSettings`.
+- **Recent samples and drag-and-drop** — drop a PE on the window to load it.
+- **Status chips** — live instruction rate, IOC count, queue depth, short
+  SHA-256, thread count and emulator state.
+
+Command-line additions:
+
+```
+--break <hex-address>    arm a breakpoint before the sample starts
+--tab <index>            select a tab at startup (existing)
+```
+

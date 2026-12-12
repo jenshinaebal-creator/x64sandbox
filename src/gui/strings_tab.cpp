@@ -53,6 +53,11 @@ void StringsTab::clearAll()
     applyFilter();
 }
 
+void StringsTab::setFilterText(const QString& text)
+{
+    filter_->setText(text);
+}
+
 void StringsTab::applyFilter()
 {
     QString needle = filter_->text();

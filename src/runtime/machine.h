@@ -7,6 +7,7 @@
 #include "runtime/environment.h"
 
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -82,6 +83,13 @@ public:
     void runSlice(int budget);
     void stop();
     void resetStop() { stopRequested_ = false; }
+
+    // Debugger breakpoints. The predicate is consulted before every instruction;
+    // returning true parks runSlice() without faulting or finishing the guest.
+    void setBreakpointCheck(std::function<bool(u64)> check) { onBreakpoint_ = std::move(check); }
+    bool breakHit() const { return breakHit_; }
+    u64 breakRip() const { return breakRip_; }
+    void clearBreakHit() { breakHit_ = false; }
 
     bool loaded() const { return loaded_; }
     bool faulted() const { return faulted_; }
@@ -192,7 +200,13 @@ public:
 
     void logApi(const std::string& module, const std::string& name,
                 const std::string& args, const std::string& resultText,
-                u64 result, bool unimplemented);
+                u64 result, bool unimplemented,
+                const u64* rawArgs = nullptr, size_t rawCount = 0);
+
+    // Re-describes a logged call against current guest memory. Returns false
+    // when the sequence number is no longer in the log.
+    bool apiCallArgs(u64 seq, std::vector<ApiArgInfo>& out) const;
+    bool apiCallBySeq(u64 seq, ApiCallRecord& out) const;
 
     ApiRegistry& apis() { return registry_; }
 
@@ -244,6 +258,9 @@ private:
     bool faulted_ = false;
     bool finished_ = false;
     bool stopRequested_ = false;
+    bool breakHit_ = false;
+    u64 breakRip_ = 0;
+    std::function<bool(u64)> onBreakpoint_;
     std::string error_;
     std::string samplePath_;
     std::string sampleWindowsPath_;

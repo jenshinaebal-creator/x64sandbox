@@ -40,14 +40,25 @@ public slots:
     void requestMemoryRead(quint64 addr, int len);
     void requestMemoryMap();
     void appendLog(const QString& level, const QString& text);
+    void setBreakpoints(const QVector<quint64>& addresses);
+    void setSpeedPercent(int percent);
+    void dumpApiCall(quint64 seq, const QString& path, int argIndex,
+                     bool includeBinary);
+
+    // Argument descriptors for one logged call, as a UTF-8 JSON array. Called
+    // over a blocking connection while the context menu is being built.
+    Q_INVOKABLE QString describeApiCall(quint64 seq);
 
     // MCP tool dispatch. Executed on the worker thread.
     Q_INVOKABLE QJsonObject mcpCall(const QString& tool, const QJsonObject& args);
 
 signals:
     void loaded(const QString& info);
+    void sampleLoaded(const QString& path, quint64 imageBase, quint64 entryPoint,
+                      quint64 imageSize);
     void loadFailed(const QString& error);
     void stateChanged(bool running);
+    void breakpointHit(quint64 rip);
     void snapshotReady(const SnapshotData& snap);
     void traceBatch(const QVector<TraceRecord>& records);
     void apiBatch(const QVector<ApiRecord>& records);
@@ -60,6 +71,7 @@ signals:
     void sandboxWriteDone(bool ok, const QString& error);
     void memoryReadReady(quint64 addr, const QByteArray& data);
     void memoryMapReady(const QVector<MemoryRegionInfo>& regions);
+    void apiDumpReady(const QString& path, bool ok, const QString& error);
     void logMessage(const QString& level, const QString& text);
 
 private slots:
@@ -72,12 +84,19 @@ private:
     void log(const QString& level, const QString& text);
     QJsonObject machineStateJson() const;
     QJsonObject mcpTool(const QString& tool, const QJsonObject& args);
+    QVector<MemoryRegionInfo> memoryRegions() const;
+    void installBreakpointCheck();
+    void runIgnoringBreakpoints(int count);
 
     std::unique_ptr<emu::Machine> machine_;
+    QString lastApiDumpMessage_;
+    QString lastApiDumpError_;
     QTimer* timer_ = nullptr;
     bool running_ = false;
     bool initialized_ = false;
     bool pendingStepUpdate_ = false;
+    int speedPercent_ = 100;
+    QSet<quint64> breakpoints_;
     qint64 lastSnapshotMs_ = 0;
     qint64 lastStringsMs_ = 0;
     qint64 lastApiMs_ = 0;

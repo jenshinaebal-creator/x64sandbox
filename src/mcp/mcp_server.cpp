@@ -53,6 +53,13 @@ QJsonArray mcpToolDefinitions()
     tools.append(tool("step",
                       "Execute a number of instructions while paused.",
                       {{"count", prop("integer", "Instruction budget (default 1)")}}));
+    QJsonObject breakpointList = prop("array", "Addresses as hex strings or numbers");
+    breakpointList["items"] = QJsonObject{{"type", "string"}};
+    tools.append(tool("breakpoints", "List armed debugger breakpoints.", {}));
+    tools.append(tool("set_breakpoints",
+                      "Replace the breakpoint set. Execution pauses before the "
+                      "instruction at each armed address.",
+                      {{"addresses", breakpointList}}, {"addresses"}));
     tools.append(tool("run_until",
                       "Run until RIP reaches an address or the instruction budget expires.",
                       {{"address", prop("string", "Target address, e.g. 0x140001000")},
@@ -76,6 +83,19 @@ QJsonArray mcpToolDefinitions()
                       "Read logged Win32/NT API calls with plaintext arguments.",
                       {{"limit", prop("integer", "Max calls")},
                        {"filter", prop("string", "Optional substring filter")}}));
+    tools.append(tool("api_call_args",
+                      "Resolved arguments of one logged API call: name, kind, raw "
+                      "value, pointer target and size.",
+                      {{"seq", prop("integer", "Sequence number from api_calls")}},
+                      {"seq"}));
+    tools.append(tool("dump_api_call",
+                      "Dump one logged API call: argument list, resolved pointers and "
+                      "hex previews. Writes a .txt report plus one .bin per pointer.",
+                      {{"seq", prop("integer", "Sequence number from api_calls")},
+                       {"path", prop("string", "Host output .txt path")},
+                       {"arg_index", prop("integer", "Dump only this argument (-1 = all)")},
+                       {"include_binary", prop("boolean", "Also write .bin files (default true)")}},
+                      {"seq", "path"}));
     tools.append(tool("disassembly", "Recent executed instruction trace.",
                       {{"limit", prop("integer", "Max instructions")}}));
     tools.append(tool("list_files", "List the virtual sandbox filesystem.", {}));

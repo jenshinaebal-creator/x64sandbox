@@ -14,6 +14,7 @@ public:
     explicit StringsTab(QWidget* parent = nullptr);
     void setStrings(const QVector<StringRecord>& strings);
     void clearAll();
+    void setFilterText(const QString& text);
 
 signals:
     void refreshRequested();

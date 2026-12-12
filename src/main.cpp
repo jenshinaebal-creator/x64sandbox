@@ -5,6 +5,8 @@
 #include "runtime/machine.h"
 
 #include <QApplication>
+#include <QCursor>
+#include <QMenu>
 #include <QCoreApplication>
 #include <QFile>
 #include <QJsonArray>
@@ -166,11 +168,19 @@ int main(int argc, char** argv)
     qRegisterMetaType<QVector<FileEntry>>("QVector<FileEntry>");
     qRegisterMetaType<MemoryRegionInfo>("MemoryRegionInfo");
     qRegisterMetaType<QVector<MemoryRegionInfo>>("QVector<MemoryRegionInfo>");
+    qRegisterMetaType<IocRecord>("IocRecord");
+    qRegisterMetaType<QVector<IocRecord>>("QVector<IocRecord>");
+    qRegisterMetaType<SampleInfo>("SampleInfo");
+    qRegisterMetaType<ApiStat>("ApiStat");
+    qRegisterMetaType<QVector<ApiStat>>("QVector<ApiStat>");
+    qRegisterMetaType<QVector<quint64>>("QVector<quint64>");
 
     QString sample;
     QString screenshot;
     QString netResponse;
+    QString breakAddress;
     int tabIndex = -1;
+    int apiMenuRow = -1;
     bool autoRun = false;
     for (int i = 1; i < argc; i++) {
         QString a = QString::fromLocal8Bit(argv[i]);
@@ -180,7 +190,10 @@ int main(int argc, char** argv)
             qputenv("X64SANDBOX_MCP_PORT", argv[++i]);
         else if (a == "--screenshot" && i + 1 < argc) screenshot = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--net-response" && i + 1 < argc) netResponse = QString::fromLocal8Bit(argv[++i]);
+        else if (a == "--break" && i + 1 < argc) breakAddress = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--tab" && i + 1 < argc) tabIndex = QString::fromLocal8Bit(argv[++i]).toInt();
+        else if (a == "--api-menu-row" && i + 1 < argc)
+            apiMenuRow = QString::fromLocal8Bit(argv[++i]).toInt();
         else if (!a.startsWith('-') && sample.isEmpty()) sample = a;
     }
 
@@ -190,9 +203,39 @@ int main(int argc, char** argv)
     window.show();
     if (tabIndex >= 0) window.selectTab(tabIndex);
     if (!sample.isEmpty()) {
-        QTimer::singleShot(0, &window, [&window, sample] { window.openSample(sample); });
+        QTimer::singleShot(0, &window, [&window, sample, breakAddress] {
+            window.openSample(sample);
+            if (!breakAddress.isEmpty()) {
+                bool ok = false;
+                const quint64 address = breakAddress.toULongLong(&ok, 0);
+                if (ok) window.addBreakpoint(address);
+            }
+        });
     }
-    if (!screenshot.isEmpty()) {
+    if (apiMenuRow >= 0 && !screenshot.isEmpty()) {
+        // QA helper: pop the API-call context menu and capture it, since a
+        // child popup is not part of the main window's grab.
+        QTimer::singleShot(3500, &window, [&window, screenshot, apiMenuRow] {
+            QMenu* menu = window.buildApiMenu(apiMenuRow);
+            if (!menu) { QApplication::quit(); return; }
+            menu->popup(QCursor::pos());
+            QMenu* sub = menu->findChild<QMenu*>();
+            if (sub) sub->popup(menu->mapToGlobal(QPoint(menu->width() - 8, 24)));
+            QTimer::singleShot(400, menu, [menu, sub, screenshot] {
+                menu->grab().save(screenshot);
+                if (sub) {
+                    QString subPath = screenshot;
+                    int dot = subPath.lastIndexOf('.');
+                    subPath.insert(dot < 0 ? subPath.size() : dot, "_submenu");
+                    sub->grab().save(subPath);
+                    sub->close();
+                }
+                menu->close();
+                menu->deleteLater();
+                QApplication::quit();
+            });
+        });
+    } else if (!screenshot.isEmpty()) {
         QTimer::singleShot(3500, &window, [&window, screenshot] {
             window.grab().save(screenshot);
             QApplication::quit();

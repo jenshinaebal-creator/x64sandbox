@@ -37,6 +37,8 @@ enum class ArgKind : u8 {
     Unknown,
 };
 
+const char* arg_kind_name(ArgKind kind);
+
 struct ApiParam {
     const char* name;
     ArgKind kind;
@@ -54,6 +56,21 @@ struct ApiDef {
     bool returnsBool = false;
 };
 
+// One argument of a logged call, resolved against the live guest memory at the
+// moment the user asks. Kept out of ApiCallRecord because only the raw argv has
+// to survive: names, kinds and pointer targets are all derivable from the
+// ApiDef plus memory.
+struct ApiArgInfo {
+    const char* name = "";
+    ArgKind kind = ArgKind::Unknown;
+    u64 value = 0;   // raw register/stack value
+    u64 target = 0;  // address the argument points at; 0 when it is not a pointer
+    u64 size = 0;    // best-effort readable byte count at `target`
+};
+
+std::vector<ApiArgInfo> describe_api_args(Machine& m, const ApiDef& def, const u64* args);
+std::vector<ApiArgInfo> describe_unknown_args(Machine& m, const u64* args, int count);
+
 struct ApiCallRecord {
     u64 seq = 0;
     u64 tick = 0;
@@ -65,6 +82,7 @@ struct ApiCallRecord {
     std::string resultText;
     u64 result = 0;
     bool unimplemented = false;
+    std::vector<u64> rawArgs; // captured argv, so the call can be re-described later
 };
 
 struct SyscallEntry {

@@ -1176,6 +1176,11 @@ void Machine::runSlice(int budget)
                 continue;
             }
         }
+        if (onBreakpoint_ && onBreakpoint_(cpu_.r.rip)) {
+            breakHit_ = true;
+            breakRip_ = cpu_.r.rip;
+            return;
+        }
         if (placeholderAt(cpu_.r.rip)) {
             neutralisePlaceholder();
             if (faulted_) return;
@@ -1470,7 +1475,8 @@ void Machine::tlsSet(size_t slot, u64 v)
 
 void Machine::logApi(const std::string& module, const std::string& name,
                      const std::string& args, const std::string& resultText,
-                     u64 result, bool unimplemented)
+                     u64 result, bool unimplemented,
+                     const u64* rawArgs, size_t rawCount)
 {
     ApiCallRecord r;
     r.seq = ++apiSeq_;
@@ -1483,11 +1489,39 @@ void Machine::logApi(const std::string& module, const std::string& name,
     r.resultText = resultText;
     r.result = result;
     r.unimplemented = unimplemented;
+    if (rawArgs && rawCount) r.rawArgs.assign(rawArgs, rawArgs + rawCount);
     apiLog_.push_back(std::move(r));
     if (apiLog_.size() > 200000) {
         apiLog_.erase(apiLog_.begin(), apiLog_.begin() + 100000);
         apiDrain_ = apiDrain_ > 100000 ? apiDrain_ - 100000 : 0;
     }
+}
+
+bool Machine::apiCallBySeq(u64 seq, ApiCallRecord& out) const
+{
+    if (apiLog_.empty()) return false;
+    // The log is append-only, so the newest records are the likely target.
+    for (size_t i = apiLog_.size(); i-- > 0;) {
+        if (apiLog_[i].seq < seq) break;
+        if (apiLog_[i].seq == seq) { out = apiLog_[i]; return true; }
+    }
+    return false;
+}
+
+bool Machine::apiCallArgs(u64 seq, std::vector<ApiArgInfo>& out) const
+{
+    out.clear();
+    ApiCallRecord r;
+    if (!apiCallBySeq(seq, r) || r.rawArgs.empty()) return false;
+    Machine& self = const_cast<Machine&>(*this);
+    const ApiDef* def = registry_.find(r.module, r.name);
+    if (def) {
+        out = describe_api_args(self, *def, r.rawArgs.data());
+    } else {
+        out = describe_unknown_args(self, r.rawArgs.data(),
+                                    (int)std::min<size_t>(r.rawArgs.size(), 8));
+    }
+    return true;
 }
 
 bool Machine::handleStub(u64 addr)
@@ -1562,7 +1596,8 @@ bool Machine::handleStub(u64 addr)
     if (nt) resultText = hex((u32)result) + " " + ntstatus_name((u32)result);
     else if (def && def->returnsBool) resultText = result ? "TRUE" : "FALSE";
     else resultText = hex(result) + " (" + std::to_string((s64)result) + ")";
-    logApi(module, name, argsText, resultText, result, unimplemented);
+    logApi(module, name, argsText, resultText, result, unimplemented,
+           argv, def ? std::min<size_t>(def->params.size(), 16) : 4);
 
     cpu_.set_reg(RAX, 8, result);
     u64 retAddr = 0;
@@ -1607,7 +1642,8 @@ void Machine::handleSyscall(u32 ssn)
     if (def) argsText = format_api_args(*this, *def, argv);
     else argsText = format_unknown_args(*this, argv, 4);
     logApi("ntdll.dll", name, argsText,
-           hex((u32)result) + " " + ntstatus_name((u32)result), result, unimplemented);
+           hex((u32)result) + " " + ntstatus_name((u32)result), result, unimplemented,
+           argv, def ? std::min<size_t>(def->params.size(), 16) : 4);
 
     cpu_.set_reg(RAX, 8, result);
     cpu_.r.rip = cpu_.r.gpr[RCX];

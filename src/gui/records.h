@@ -54,6 +54,39 @@ struct FileEntry {
 struct MemoryRegionInfo {
     quint64 base = 0;
     quint64 size = 0;
+    quint64 protect = 0;
+    bool executable = false;
+};
+
+// One extracted indicator of compromise. Extraction and de-duplication run on
+// the analysis thread; the GUI only renders the finished list.
+struct IocRecord {
+    QString kind;   // url, domain, ipv4, email, registry, path, mutex
+    QString value;
+    quint64 addr = 0;
+    quint32 hits = 1;
+};
+
+// Static facts about the loaded image, computed off the GUI and emulator
+// threads while the sample is already running.
+struct SampleInfo {
+    QString path;
+    QString sha256;
+    QString md5;
+    quint64 size = 0;
+    double entropy = 0.0;
+    QString machine;
+    int sections = 0;
+    QStringList sectionNames;
+    QStringList sectionDetails;
+    quint64 imageBase = 0;
+    quint64 entryPoint = 0;
+};
+
+struct ApiStat {
+    QString module;
+    QString name;
+    quint64 count = 0;
 };
 
 Q_DECLARE_METATYPE(SnapshotData)
@@ -66,3 +99,8 @@ Q_DECLARE_METATYPE(QVector<StringRecord>)
 Q_DECLARE_METATYPE(FileEntry)
 Q_DECLARE_METATYPE(QVector<FileEntry>)
 Q_DECLARE_METATYPE(QVector<MemoryRegionInfo>)
+Q_DECLARE_METATYPE(IocRecord)
+Q_DECLARE_METATYPE(QVector<IocRecord>)
+Q_DECLARE_METATYPE(SampleInfo)
+Q_DECLARE_METATYPE(ApiStat)
+Q_DECLARE_METATYPE(QVector<ApiStat>)

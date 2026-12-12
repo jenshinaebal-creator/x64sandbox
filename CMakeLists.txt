@@ -28,6 +28,14 @@ add_executable(x64sandbox
     src/runtime/machine.cpp
     src/gui/mainwindow.cpp
     src/gui/machine_worker.cpp
+    src/gui/update_worker.cpp
+    src/gui/theme.cpp
+    src/gui/command_palette.cpp
+    src/gui/ioc_panel.cpp
+    src/gui/heatmap_widget.cpp
+    src/gui/analysis_tab.cpp
+    src/gui/memmap_tab.cpp
+    src/gui/report.cpp
     src/gui/disasm_tab.cpp
     src/gui/registers_tab.cpp
     src/gui/strings_tab.cpp

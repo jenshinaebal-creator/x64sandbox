@@ -539,6 +539,34 @@ static std::string format_arg(Machine& m, const ApiDef& def, size_t idx, u64 v)
     }
 }
 
+const char* arg_kind_name(ArgKind kind)
+{
+    switch (kind) {
+    case ArgKind::Hex: return "Hex";
+    case ArgKind::Decimal: return "Decimal";
+    case ArgKind::Signed: return "Signed";
+    case ArgKind::Bool: return "Bool";
+    case ArgKind::Handle: return "Handle";
+    case ArgKind::AnsiString: return "AnsiString";
+    case ArgKind::WideString: return "WideString";
+    case ArgKind::OutputAnsi: return "OutputAnsi";
+    case ArgKind::OutputWide: return "OutputWide";
+    case ArgKind::Buffer: return "Buffer";
+    case ArgKind::OutputBuffer: return "OutputBuffer";
+    case ArgKind::Pointer: return "Pointer";
+    case ArgKind::Status: return "Status";
+    case ArgKind::AccessMask: return "AccessMask";
+    case ArgKind::FileAttributes: return "FileAttributes";
+    case ArgKind::RegType: return "RegType";
+    case ArgKind::SizeArg: return "SizeArg";
+    case ArgKind::OutSize: return "OutSize";
+    case ArgKind::Pid: return "Pid";
+    case ArgKind::Tid: return "Tid";
+    case ArgKind::HResult: return "HResult";
+    default: return "Unknown";
+    }
+}
+
 std::string format_api_args(Machine& m, const ApiDef& def, const u64* args)
 {
     std::string out = def.name + "(";
@@ -595,6 +623,146 @@ std::string format_api_args(Machine& m, const ApiDef& def, const u64* args)
         }
     }
     out += ")";
+    return out;
+}
+
+
+namespace {
+
+u64 mapped_run(const Memory& mem, u64 addr, u64 limit)
+{
+    u64 n = 0;
+    while (n < limit && (mem.perm_at(addr + n) & PERM_READ)) n++;
+    return n;
+}
+
+u64 ansi_length_bounded(Machine& m, u64 addr, u64 limit)
+{
+    for (u64 i = 0; i < limit; i++) {
+        u8 c = 0;
+        if (!m.memory().read(addr + i, &c, 1) || c == 0) return i;
+    }
+    return limit;
+}
+
+u64 wide_length_bounded(Machine& m, u64 addr, u64 units)
+{
+    for (u64 i = 0; i < units; i++) {
+        u16 c = 0;
+        if (!m.memory().read(addr + i * 2, &c, 2) || c == 0) return i;
+    }
+    return units;
+}
+
+} // namespace
+
+std::vector<ApiArgInfo> describe_api_args(Machine& m, const ApiDef& def, const u64* args)
+{
+    std::vector<ApiArgInfo> out;
+    out.reserve(def.params.size());
+    for (size_t i = 0; i < def.params.size(); i++) {
+        const ApiParam& p = def.params[i];
+        ApiArgInfo a;
+        a.name = p.name;
+        a.kind = p.kind;
+        a.value = args[i];
+        switch (p.kind) {
+        case ArgKind::AnsiString:
+            if (a.value) {
+                a.target = a.value;
+                a.size = ansi_length_bounded(m, a.value, 1024) + 1;
+            }
+            break;
+        case ArgKind::WideString:
+            if (a.value) {
+                a.target = a.value;
+                a.size = (wide_length_bounded(m, a.value, 512) + 1) * 2;
+            }
+            break;
+        case ArgKind::OutputAnsi: {
+            u64 cap = 1024;
+            if (i + 1 < def.params.size() &&
+                (def.params[i + 1].kind == ArgKind::Decimal ||
+                 def.params[i + 1].kind == ArgKind::SizeArg) && args[i + 1])
+                cap = std::min<u64>(args[i + 1], 4096);
+            if (a.value) {
+                a.target = a.value;
+                a.size = std::min<u64>(ansi_length_bounded(m, a.value, cap) + 1, cap);
+            }
+            break;
+        }
+        case ArgKind::OutputWide: {
+            u64 cap = 512;
+            if (i + 1 < def.params.size() &&
+                (def.params[i + 1].kind == ArgKind::Decimal ||
+                 def.params[i + 1].kind == ArgKind::SizeArg) && args[i + 1])
+                cap = std::min<u64>(args[i + 1], 2048);
+            if (a.value) {
+                a.target = a.value;
+                a.size = std::min<u64>((wide_length_bounded(m, a.value, cap) + 1) * 2, cap * 2);
+            }
+            break;
+        }
+        case ArgKind::Buffer:
+        case ArgKind::OutputBuffer: {
+            u64 size = 0;
+            if (p.aux >= 0) {
+                size = args[p.aux];
+                if ((size_t)p.aux < def.params.size() &&
+                    (def.params[p.aux].kind == ArgKind::Pointer ||
+                     def.params[p.aux].kind == ArgKind::OutSize)) {
+                    u32 n = 0;
+                    if (m.memory().read(args[p.aux], n)) size = n;
+                }
+            }
+            if (a.value) { a.target = a.value; a.size = size; }
+            break;
+        }
+        case ArgKind::Pointer:
+            if (a.value) {
+                a.target = a.value;
+                // Struct pointers carry no length; show the head of the object.
+                a.size = std::min<u64>(mapped_run(m.memory(), a.value, 0x100), 0x100);
+            }
+            break;
+        default:
+            break;
+        }
+        // Fallback: anything that lands in readable guest memory can be
+        // followed. This is what makes variadic pointers declared as plain Hex
+        // (wsprintfA, printf, ...) dumpable at all.
+        if (!a.target && a.value >= 0x10000) {
+            u64 run = mapped_run(m.memory(), a.value, 0x1000);
+            if (run >= 8) {
+                a.target = a.value;
+                a.size = std::min<u64>(run, 0x1000);
+            }
+        }
+        out.push_back(a);
+    }
+    return out;
+}
+
+std::vector<ApiArgInfo> describe_unknown_args(Machine& m, const u64* args, int count)
+{
+    static const char* names[8] = {"arg0", "arg1", "arg2", "arg3",
+                                   "arg4", "arg5", "arg6", "arg7"};
+    std::vector<ApiArgInfo> out;
+    out.reserve((size_t)count);
+    for (int i = 0; i < count; i++) {
+        ApiArgInfo a;
+        a.name = i < 8 ? names[i] : "arg";
+        a.kind = ArgKind::Unknown;
+        a.value = args[i];
+        if (args[i] >= 0x10000) {
+            u64 run = mapped_run(m.memory(), args[i], 0x400);
+            if (run >= 8) {
+                a.target = args[i];
+                a.size = run;
+            }
+        }
+        out.push_back(a);
+    }
     return out;
 }
 
