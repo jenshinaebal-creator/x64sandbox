@@ -187,6 +187,11 @@ void Machine::setupSystemRegions()
     // KUSER is read-only for the guest, but the emulator refreshes its time
     // fields, so keep the page writable on our side.
     mem_.map(KUSER_BASE, PAGE_SIZE, PERM_RW);
+    // Many samples terminate a failed download by writing a NUL through a null
+    // buffer. Keep a single scratch page at 0 so analysis continues past that
+    // guest-side error path. Set X64SANDBOX_NO_NULL_PAGE=1 for strict behavior.
+    if (!std::getenv("X64SANDBOX_NO_NULL_PAGE"))
+        mem_.map(0, PAGE_SIZE, PERM_RW);
     mem_.map(PEB_ARENA, PEB_ARENA_SIZE, PERM_RW);
     mem_.map(TEB_ARENA, TEB_ARENA_SIZE, PERM_RW);
     mem_.map(MAIN_STACK, MAIN_STACK_SIZE, PERM_RW);

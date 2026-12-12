@@ -254,6 +254,10 @@ samples/          small test programs built with mingw-w64
   `recv` can replay a captured payload, but a sample that performs its own TLS
   handshake will fail at the handshake unless the capture is a matching server
   transcript.
+- Page 0 is mapped as a read/write scratch page so samples survive guest-side
+  null-terminator writes after a simulated network failure. Set
+  `X64SANDBOX_NO_NULL_PAGE=1` to keep it unmapped for anti-VM-sensitive
+  analysis.
 - No real SEH unwinding; `__C_specific_handler` is a stub. C++ exceptions in
   guest code are not unwound.
 - No kernel, no driver emulation, no real network. TCP connect/send/recv are

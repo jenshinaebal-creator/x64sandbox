@@ -490,6 +490,31 @@ void register_kernel32_anon(ApiRegistry& r)
             writeSystemTime(m, a[0], filetimeToParts(m.systemTime100ns()));
             return 0;
         });
+    add("IsValidCodePage", {{"CodePage", ArgKind::Decimal}},
+        [](Machine&, const u64* a) -> u64 {
+            const u32 cp = (u32)a[0];
+            switch (cp) {
+            case 0: case 437: case 850: case 932: case 936: case 949: case 950:
+            case 1200: case 1201: case 1250: case 1251: case 1252: case 1253:
+            case 1254: case 1255: case 1256: case 1257: case 1258:
+            case 20127: case 28591: case 65000: case 65001:
+                return 1;
+            default:
+                return 0;
+            }
+        });
+    add("InitializeSListHead", {{"ListHead", ArgKind::Pointer}},
+        [](Machine& m, const u64* a) -> u64 {
+            if (a[0]) m.memory().write<u64>(a[0], 0);
+            return 0;
+        }, true);
+    add("AppPolicyGetProcessTerminationMethod",
+        {{"processToken", ArgKind::Handle}, {"policy", ArgKind::Pointer}},
+        [](Machine& m, const u64* a) -> u64 {
+            if (a[1]) m.memory().write<u32>(a[1], 0); // AppPolicyProcessTerminationMethod_ExitProcess
+            return 0;
+        }, true);
+
     add("GetSystemTimeAsFileTime", {{"lpSystemTimeAsFileTime", ArgKind::Pointer}},
         [](Machine& m, const u64* a) -> u64 {
             writeFiletime(m, a[0], m.systemTime100ns());
