@@ -14,6 +14,63 @@ endif()
 find_package(Qt6 REQUIRED COMPONENTS Widgets Network)
 find_package(Threads REQUIRED)
 
+# CLR metadata, signature and disassembly layer. Kept Qt-free so the report
+# tool and the headless metadata tests can link it without the GUI.
+add_library(clr_meta STATIC
+    src/clr/metadata.cpp
+    src/clr/signature.cpp
+    src/clr/disasm.cpp
+    src/clr/report.cpp
+)
+target_include_directories(clr_meta PUBLIC src)
+if(MSVC)
+    target_compile_options(clr_meta PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(clr_meta PRIVATE -Wall -Wextra -Wno-unused-parameter -fno-exceptions)
+endif()
+
+add_library(clr_runtime STATIC
+    src/clr/support.cpp
+    src/clr/runtime.cpp
+    src/clr/heap.cpp
+    src/clr/interp.cpp
+    src/clr/bcl.cpp
+    src/clr/pinvoke.cpp
+)
+target_include_directories(clr_runtime PUBLIC src)
+target_link_libraries(clr_runtime PUBLIC clr_meta)
+if(MSVC)
+    target_compile_options(clr_runtime PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(clr_runtime PRIVATE -Wall -Wextra -Wno-unused-parameter -fno-exceptions)
+endif()
+
+add_executable(mdreport
+    tools/mdreport.cpp
+    src/pe/pe_loader.cpp
+    src/common/memory.cpp
+)
+target_include_directories(mdreport PRIVATE src)
+target_link_libraries(mdreport PRIVATE clr_meta)
+if(MSVC)
+    target_compile_options(mdreport PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(mdreport PRIVATE -Wall -Wextra -Wno-unused-parameter -fno-exceptions)
+endif()
+
+add_executable(clr_tests
+    tests/clr_metadata.cpp
+    src/pe/pe_loader.cpp
+    src/common/memory.cpp
+)
+target_include_directories(clr_tests PRIVATE src)
+target_link_libraries(clr_tests PRIVATE clr_meta)
+if(MSVC)
+    target_compile_options(clr_tests PRIVATE /W4 /permissive- /EHs-c-)
+else()
+    target_compile_options(clr_tests PRIVATE -Wall -Wextra -Wno-unused-parameter -fno-exceptions)
+endif()
+
 add_executable(x64sandbox
     src/main.cpp
     src/common/memory.cpp
@@ -49,7 +106,7 @@ add_executable(x64sandbox
 )
 
 target_include_directories(x64sandbox PRIVATE src)
-target_link_libraries(x64sandbox PRIVATE Qt6::Widgets Qt6::Network Threads::Threads)
+target_link_libraries(x64sandbox PRIVATE Qt6::Widgets Qt6::Network Threads::Threads clr_runtime)
 
 if(MSVC)
     target_compile_options(x64sandbox PRIVATE /W4 /permissive-)

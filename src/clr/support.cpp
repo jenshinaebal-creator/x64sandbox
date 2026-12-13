@@ -1,0 +1,370 @@
+#include "clr/runtime.h"
+
+#include "clr/report.h"
+#include "clr/text.h"
+#include "runtime/machine.h"
+
+#include <cstdio>
+#include <cstring>
+#include <sstream>
+
+namespace emu::clr {
+
+namespace {
+std::string fmtPrimitive(const Value& v)
+{
+    if (!v.type) return hex(v.bits);
+    switch (v.type->kind) {
+    case TypeKind::Bool: return v.bits ? "true" : "false";
+    case TypeKind::Char: {
+        char16_t c = (char16_t)v.bits;
+        std::u16string s(1, c);
+        return "'" + utf16ToUtf8(s) + "'";
+    }
+    case TypeKind::I1: return std::to_string((s32)(s8)v.bits);
+    case TypeKind::U1: return std::to_string((u32)(u8)v.bits);
+    case TypeKind::I2: return std::to_string((s32)(s16)v.bits);
+    case TypeKind::U2: return std::to_string((u32)(u16)v.bits);
+    case TypeKind::I4: return std::to_string((s32)v.bits);
+    case TypeKind::U4: return std::to_string((u32)v.bits);
+    case TypeKind::I8: return std::to_string((s64)v.bits);
+    case TypeKind::U8: return std::to_string(v.bits);
+    case TypeKind::R4: {
+        float f = 0;
+        u32 bits = (u32)v.bits;
+        std::memcpy(&f, &bits, 4);
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%g", (double)f);
+        return buf;
+    }
+    case TypeKind::R8: {
+        double d = 0;
+        std::memcpy(&d, &v.bits, 8);
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%g", d);
+        return buf;
+    }
+    case TypeKind::IntPtr: case TypeKind::UIntPtr: case TypeKind::Pointer:
+        return hex(v.bits);
+    default: return hex(v.bits);
+    }
+}
+}
+
+void Runtime::pushNotice(const std::string& s)
+{
+    if (draining_) return;
+    if (notices_.size() >= 20000) {
+        noticesDropped_++;
+        return;
+    }
+    notices_.push_back(s);
+}
+
+void Runtime::notice(const std::string& text)
+{
+    pushNotice(text);
+}
+
+std::vector<std::string> Runtime::takeNotices()
+{
+    std::vector<std::string> out;
+    out.swap(notices_);
+    if (noticesDropped_) {
+        out.push_back("clr: " + std::to_string(noticesDropped_) +
+                      " managed notices dropped (bounded console queue)");
+        noticesDropped_ = 0;
+    }
+    return out;
+}
+
+void Runtime::logApiRecord(const std::string& name, const std::string& args,
+                           const std::string& result, u64 resultValue)
+{
+    machine_.logApi("clr", name, args, result, resultValue, false);
+}
+
+std::string Runtime::valueText(const Value& v) const
+{
+    if (v.address) return "<addr " + hex(v.bits) + ">";
+    if (v.bits == 0 && v.type && !v.type->isValueType) return "null";
+    if (!v.type) return hex(v.bits);
+    if (v.boxed && v.type->isValueType) {
+        if (v.type->isPrimitive) {
+            u64 bits = 0;
+            readGuest(v.bits + 8, &bits, v.type->size ? v.type->size : 8);
+            Value raw{bits, v.type, false};
+            if (v.type->kind == TypeKind::Bool) return raw.bits ? "True" : "False";
+            return fmtPrimitive(raw);
+        }
+        if (v.type->builtinKind == Builtin::DateTime) {
+            u64 ticks = 0;
+            readGuest(v.bits + 8, &ticks, 8);
+            return "DateTime(" + std::to_string(ticks) + ")";
+        }
+        if (v.type->builtinKind == Builtin::Guid) return "Guid";
+        return v.type->displayName() + " boxed";
+    }
+    if (v.type->kind == TypeKind::String) {
+        const std::u16string s = readString(v.bits);
+        return "\"" + sanitizeForLog(utf16ToUtf8(s), 120) + "\"";
+    }
+    if (v.type->kind == TypeKind::Array) {
+        u64 len = 0;
+        readGuest<u64>(v.bits + 16, len);
+        return (v.type->element ? v.type->element->displayName() : std::string("?")) +
+               "[" + std::to_string(len) + "]";
+    }
+    if (v.type->isPrimitive || v.type->kind == TypeKind::String) return fmtPrimitive(v);
+    return v.type->displayName() + " @" + hex(v.bits);
+}
+
+void Runtime::logManagedCall(MethodDesc* method, u64 self, const std::vector<Value>& args)
+{
+    std::string line = "[il] ";
+    for (size_t i = 1; i < frames_.size() && i < 12; i++) line += "  ";
+    line += method->displayName();
+    if (!args.empty()) {
+        line += "(";
+        for (size_t i = 0; i < args.size() && i < 6; i++) {
+            if (i) line += ", ";
+            line += valueText(args[i]);
+        }
+        if (args.size() > 6) line += ", ...";
+        line += ")";
+    } else if (!method->isStatic) {
+        Value selfV{self, method->owner, false};
+        line += " [this=" + valueText(selfV) + "]";
+    }
+    (void)self;
+    pushNotice(line);
+    if (trace_.size() < 4096) trace_.push_back(line);
+    else trace_[(ticks_ / 7) % 4096] = line;
+}
+
+void Runtime::logShim(const std::string& name, const std::vector<Value>& args,
+                      const std::string& resultText, u64 result)
+{
+    std::string argText;
+    for (size_t i = 0; i < args.size() && i < 8; i++) {
+        if (i) argText += ", ";
+        argText += valueText(args[i]);
+    }
+    logApiRecord(name, argText, resultText, result);
+    static size_t logged = 0;
+    if (logged < 4000) {
+        logged++;
+        pushNotice("[cli] " + name + "(" + sanitizeForLog(argText, 160) + ") -> " +
+                   resultText);
+    }
+}
+
+void Runtime::fault(const std::string& message)
+{
+    if (faulted_) return;
+    if (frames_.empty()) {
+        fault_ = message;
+    } else {
+        fault_ = message + "\n  managed stack:\n" + stackTraceText();
+    }
+    faulted_ = true;
+    frames_.clear();
+    frameTop_ = frameBase_;
+}
+
+std::string Runtime::stackTraceText() const
+{
+    std::string out;
+    size_t n = 0;
+    for (size_t i = frames_.size(); i-- > 0 && n < 24; n++) {
+        const Frame& f = frames_[i];
+        out += "    at " + (f.method ? f.method->displayName() : std::string("?")) +
+               " IL_" + hex_pad(f.ip, 4);
+        if (f.method && f.method->token) out += " (token " + hex(f.method->token) + ")";
+        out += "\n";
+    }
+    return out;
+}
+
+std::string Runtime::exceptionText(u64 obj) const
+{
+    if (!obj) return "<no exception>";
+    u64 header = 0;
+    readGuest<u64>(obj, header);
+    ClrType* type = typeFromId((u32)header);
+    std::string text = type ? type->displayName() : "unknown exception";
+    u64 msg = 0;
+    if (type && type->builtinKind == Builtin::Exception && readGuest<u64>(obj + 8, msg) && msg) {
+        text += ": " + sanitizeForLog(utf16ToUtf8(readString(msg)), 300);
+    }
+    return text;
+}
+
+u64 Runtime::makeException(const std::string& fullTypeName, const std::string& message)
+{
+    ClrType* type = ensureBuiltinType(fullTypeName);
+    if (!type) type = exceptionType_;
+    ensureLayout(type);
+    const u64 obj = allocObject(type);
+    if (!obj) return 0;
+    if (type->instanceSize >= 8) {
+        const u64 msg = allocString(utf8ToUtf16(message));
+        writeGuest<u64>(obj + 8, msg);
+    }
+    return obj;
+}
+
+void Runtime::throwManaged(const std::string& fullTypeName, const std::string& message)
+{
+    const u64 obj = makeException(fullTypeName, message);
+    if (!obj) return;
+    throwExceptionObject(obj);
+}
+
+void Runtime::throwExceptionObject(u64 obj)
+{
+    pendingException_ = obj;
+}
+
+std::string Runtime::managedInfo() const
+{
+    if (!mainAssembly_) return "no managed assembly";
+    std::string entry = "-";
+    if (entryMethod) entry = entryMethod->displayName();
+    return "CLR " + mainAssembly_->md.version() + " assembly " + mainAssembly_->name +
+           " v" + mainAssembly_->version + " entry " + entry + " (" +
+           std::to_string(mainAssembly_->md.rowCount(Table::TypeDef)) + " types, " +
+           std::to_string(mainAssembly_->md.rowCount(Table::MethodDef)) + " methods)";
+}
+
+std::string Runtime::reportText(bool includeIl) const
+{
+    std::ostringstream o;
+    o << managedInfo() << "\n";
+    o << "managed heap: " << ((heapCursor_ - heapBase_) / 1024) << " KiB used, "
+      << (heapCapacity_ / (1024 * 1024)) << " MiB cap\n";
+    o << "instruction ticks: " << ticks_ << "\n";
+    if (faulted_) o << "fault: " << fault_ << "\n";
+    if (mainAssembly_) {
+        o << "\n";
+        o << managedReportText(mainAssembly_->md, includeIl);
+    }
+    return o.str();
+}
+
+std::string Runtime::reportJson() const
+{
+    std::ostringstream o;
+    o << "{";
+    o << "\"assembly\":\"" << jsonEscape(mainAssembly_ ? mainAssembly_->name : "") << "\",";
+    o << "\"version\":\"" << jsonEscape(mainAssembly_ ? mainAssembly_->version : "") << "\",";
+    o << "\"entry\":\"" << jsonEscape(entryMethod ? entryMethod->displayName() : "") << "\",";
+    o << "\"ticks\":" << ticks_ << ",";
+    o << "\"frames\":" << frames_.size() << ",";
+    o << "\"heap_kib\":" << ((heapCursor_ - heapBase_) / 1024) << ",";
+    o << "\"shims\":" << shims.size() << ",";
+    o << "\"faulted\":" << (faulted_ ? "true" : "false") << ",";
+    o << "\"fault\":\"" << jsonEscape(fault_) << "\"";
+    if (mainAssembly_) {
+        o << ",\"metadata\":";
+        std::string md = managedReportJson(mainAssembly_->md, false);
+        o << md;
+    }
+    o << "}";
+    return o.str();
+}
+
+std::string Runtime::stateJson() const
+{
+    std::ostringstream o;
+    o << "{";
+    o << "\"assembly\":\"" << jsonEscape(mainAssembly_ ? mainAssembly_->name : "") << "\",";
+    o << "\"entry\":\"" << jsonEscape(entryMethod ? entryMethod->displayName() : "") << "\",";
+    o << "\"ticks\":" << ticks_ << ",";
+    o << "\"frames\":" << frames_.size() << ",";
+    o << "\"heap_kib\":" << ((heapCursor_ - heapBase_) / 1024) << ",";
+    o << "\"faulted\":" << (faulted_ ? "true" : "false") << ",";
+    o << "\"fault\":\"" << jsonEscape(fault_) << "\",";
+    o << "\"stack\":[";
+    for (size_t i = frames_.size(); i-- > 0;) {
+        if (i + 1 < frames_.size()) o << ",";
+        o << "{\"method\":\"" << jsonEscape(frames_[i].method ? frames_[i].method->displayName() : "") << "\",";
+        o << "\"il\":" << frames_[i].ip << "}";
+    }
+    o << "],\"trace\":[";
+    size_t start = trace_.size() > 16 ? trace_.size() - 16 : 0;
+    for (size_t i = start; i < trace_.size(); i++) {
+        if (i > start) o << ",";
+        o << "\"" << jsonEscape(trace_[i]) << "\"";
+    }
+    o << "]}";
+    return o.str();
+}
+
+std::vector<std::string> Runtime::traceSnapshot(size_t max) const
+{
+    std::vector<std::string> out;
+    const size_t start = trace_.size() > max ? trace_.size() - max : 0;
+    for (size_t i = start; i < trace_.size(); i++) out.push_back(trace_[i]);
+    return out;
+}
+
+bool Runtime::invokeManagedSync(MethodDesc* method, u64 self, std::vector<Value> args,
+                                Value& out)
+{
+    if (!method) return false;
+    if (faulted_) return false;
+    if (method->builtin) {
+        Value selfValue{self, method->owner, false};
+        return invokeBuiltin(method, selfValue, args, out);
+    }
+    if (method->isPinvoke) return invokePInvoke(method, args, out);
+    const size_t baseDepth = frames_.size();
+    const size_t savedFloor = unwindFloor_;
+    const size_t savedSync = syncBase_;
+    unwindFloor_ = baseDepth;
+    syncBase_ = baseDepth;
+    hasLastReturn_ = false;
+    Value thisV{self, method->owner, false};
+    if (!pushFrame(method, std::move(args), method->isStatic ? nullptr : &thisV)) {
+        unwindFloor_ = savedFloor;
+        syncBase_ = savedSync;
+        return false;
+    }
+    u64 guard = 0;
+    while (frames_.size() > baseDepth && !faulted_ && !finished_) {
+        if (pendingException_ != 0) break;
+        if (!step()) break;
+        if (++guard > 50000000ull) {
+            fault("managed call exceeded nested instruction budget: " + method->displayName());
+            break;
+        }
+    }
+    while (frames_.size() > baseDepth) popFrame(nullptr);
+    unwindFloor_ = savedFloor;
+    syncBase_ = savedSync;
+    if (faulted_ || pendingException_ != 0) return false;
+    if (hasLastReturn_) {
+        out = lastReturn_;
+        hasLastReturn_ = false;
+    } else {
+        out = Value{};
+    }
+    return true;
+}
+
+bool Runtime::callMethod(MethodDesc* method, u64 self, std::vector<Value> args, Value& ret,
+                         bool sync)
+{
+    if (sync) return invokeManagedSync(method, self, std::move(args), ret);
+    if (!method) return false;
+    if (method->builtin) {
+        Value selfValue{self, method->owner, false};
+        return invokeBuiltin(method, selfValue, args, ret);
+    }
+    if (method->isPinvoke) return invokePInvoke(method, args, ret);
+    Value thisV{self, method->owner, false};
+    return pushFrame(method, std::move(args), method->isStatic ? nullptr : &thisV);
+}
+
+} // namespace emu::clr
