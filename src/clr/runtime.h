@@ -150,6 +150,7 @@ struct ClrType {
     bool cctorState = false;          // .cctor has run
     bool cctorRunning = false;
     bool cctorFailed = false;
+    u64 cctorException = 0;           // original throw, re-wrapped on later access
     std::string cctorError;
     std::string fullName() const
     {
@@ -337,6 +338,10 @@ public:
     u64 frameAlloc(Frame& f, u32 size, u32 align);
     bool allocHeap(u64 size, u32 align, u64& out, std::string& err);
 
+    // MemoryStream writes land in the caller's array as well when the stream was
+    // constructed over one; the guest reads that array directly.
+    void memoryStreamSync(u64 obj, u64 at, const u8* bytes, u64 n);
+
     // Type system.
     ClrType* typeByName(const std::string& fullName);
     ClrType* typeFromToken(Assembly* assembly, u32 token, const TypeContext& ctx);
@@ -409,6 +414,9 @@ public:
     u64 pendingException() const { return pendingException_; }
     void clearPendingException() { pendingException_ = 0; }
     u64 makeException(const std::string& fullTypeName, const std::string& message);
+    // Failed type initializer wrapper: message names the type, InnerException
+    // holds the original throw (null `inner` still yields the wrapper).
+    u64 makeTypeInitializationException(ClrType* type, u64 inner);
     std::string exceptionText(u64 obj) const;
     void fault(const std::string& message);
     // Canonical "no shim for this builtin" fault. Names the declaring type and
@@ -444,6 +452,9 @@ public:
 
     // Shims and P/Invoke.
     void installShims();
+    // Exception members the runtime itself depends on (InnerException on the
+    // failed-initializer wrapper); registered after installShims().
+    void installExceptionShims();
     bool invokeBuiltin(MethodDesc* method, const Value& self, std::vector<Value>& args, Value& ret);
     bool invokePInvoke(MethodDesc* method, const std::vector<Value>& args, Value& ret);
 
@@ -480,6 +491,13 @@ public:
     struct MemoryStreamState {
         std::vector<u8> data;
         u64 pos = 0;
+        // A MemoryStream constructed over a caller's array shares that array in
+        // real .NET: writes are visible to the caller, and reads past the last
+        // write see the array's original bytes. Without this the guest reads a
+        // stale buffer while the shim's copy holds the data.
+        u64 array = 0;       // guest byte[] object the stream was built on
+        u64 arrayOffset = 0; // element index in `array` where data[0] lands
+        u64 arrayCount = 0;  // elements the stream may touch
     };
     struct ProcessState {
         u32 pid = 0;

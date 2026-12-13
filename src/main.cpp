@@ -3,13 +3,16 @@
 #include "gui/machine_worker.h"
 #include "mcp/mcp_server.h"
 #include "runtime/machine.h"
+#include "clr/decompile.h"
 #include "clr/runtime.h"
+#include "pe/pe.h"
 
 #include <QApplication>
 #include <QCursor>
 #include <QMenu>
 #include <QCoreApplication>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -21,8 +24,57 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <utility>
+#include <vector>
 
 #include <unistd.h>
+
+static int runDecompile(const QString& target, const QString& path)
+{
+    emu::PeImage raw;
+    std::string err;
+    if (!emu::PeLoader::parseFile(path.toStdString(), raw, err)) {
+        std::fprintf(stderr, "decompile: %s\n", err.c_str());
+        return 1;
+    }
+    emu::clr::Assembly assembly;
+    assembly.pe = std::move(raw);
+    assembly.path = path.toStdString();
+    assembly.name = QFileInfo(path).fileName().toStdString();
+    if (!assembly.md.parse(assembly.pe, err)) {
+        std::fprintf(stderr, "decompile: %s\n", err.c_str());
+        return 1;
+    }
+    emu::clr::Decompiler decompiler(assembly);
+    auto print = [](const emu::clr::DecompiledMethod& m) {
+        std::printf("// %s\n%s\n%s\n", m.name.c_str(), m.signature.c_str(),
+                    m.body.c_str());
+        if (!m.complete)
+            std::printf("// NOTE: incomplete - %s\n",
+                        m.note.empty() ? "construct not recovered" : m.note.c_str());
+    };
+    if (target == "all") {
+        // One compilable file: namespaces, type declarations, every method
+        // inside its own type.
+        std::printf("%s", decompiler.compilationUnit().c_str());
+        return 0;
+    }
+    bool ok = false;
+    const quint64 token = target.toULongLong(&ok, 0);
+    if (!ok || token == 0 || token > 0xFFFFFFFFull) {
+        std::fprintf(stderr, "decompile: expected 0xTOKEN or all, got %s\n",
+                     target.toLocal8Bit().constData());
+        return 2;
+    }
+    emu::clr::DecompiledMethod m = decompiler.method((emu::u32)token);
+    if (m.name.empty()) {
+        std::fprintf(stderr, "decompile: token %s is not a MethodDef\n",
+                     target.toLocal8Bit().constData());
+        return 2;
+    }
+    print(m);
+    return 0;
+}
 
 static int runHeadless(const QString& path, const QString& netResponse = {},
                        int reportMode = 0, const QString& modsDir = {},
@@ -169,6 +221,24 @@ static int runMcpStdio(QCoreApplication& app)
 
 int main(int argc, char** argv)
 {
+    // `--decompile <all|0xTOKEN> <assembly>` runs the managed decompiler and
+    // exits without touching the guest. The GUI form `--decompile 0xADDR`
+    // (one argument, sample given separately) is untouched: the two-argument
+    // form is only taken when the second value names a readable file.
+    for (int i = 1; i + 2 < argc; i++) {
+        if (std::strcmp(argv[i], "--decompile") != 0) continue;
+        const std::string target = argv[i + 1];
+        const std::string path = argv[i + 2];
+        const bool looksAll = target == "all";
+        const bool looksToken = target.size() > 2 && target[0] == '0' &&
+                                (target[1] == 'x' || target[1] == 'X');
+        QFile probe(QString::fromLocal8Bit(path.c_str()));
+        if ((looksAll || looksToken) && probe.exists()) {
+            return runDecompile(QString::fromStdString(target),
+                                QString::fromStdString(path));
+        }
+    }
+
     bool stdioMode = false;
     for (int i = 1; i < argc; i++)
         if (std::strcmp(argv[i], "--mcp-stdio") == 0) stdioMode = true;

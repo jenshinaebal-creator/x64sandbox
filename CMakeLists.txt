@@ -45,7 +45,17 @@ add_library(clr_runtime STATIC
     src/clr/interp.cpp
     src/clr/bcl.cpp
     src/clr/bcl_winforms.cpp
+    src/clr/bcl_reflection.cpp
+    src/clr/bcl_linq.cpp
+    src/clr/bcl_io.cpp
+    src/clr/bcl_threading.cpp
+    src/clr/bcl_collections.cpp
+    src/clr/bcl_assembly.cpp
+    src/clr/bcl_text.cpp
+    src/clr/bcl_buffer.cpp
+    src/clr/bcl_console.cpp
     src/clr/pinvoke.cpp
+    src/clr/decompile.cpp
 )
 target_include_directories(clr_runtime PUBLIC src)
 target_link_libraries(clr_runtime PUBLIC clr_meta)

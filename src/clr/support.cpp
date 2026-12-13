@@ -4,6 +4,7 @@
 #include "clr/text.h"
 #include "runtime/machine.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -159,6 +160,22 @@ void Runtime::logShim(const std::string& name, const std::vector<Value>& args,
     }
 }
 
+// A MemoryStream built on a caller's array must publish its writes there: the
+// guest keeps reading the array object, not the shim's private copy. bcl_io owns
+// the stream surface; this hop exists so the two views cannot drift.
+void Runtime::memoryStreamSync(u64 obj, u64 at, const u8* bytes, u64 n)
+{
+    auto it = memoryStreams.find(obj);
+    if (it == memoryStreams.end()) return;
+    const MemoryStreamState& ms = it->second;
+    if (!ms.array || !n) return;
+    if (at < ms.arrayOffset) return;
+    u64 start = at - ms.arrayOffset;
+    if (start >= ms.arrayCount) return;
+    n = std::min<u64>(n, ms.arrayCount - start);
+    writeGuest(ms.array + 24 + start, bytes, (size_t)n);
+}
+
 void Runtime::fault(const std::string& message)
 {
     if (faulted_) return;
@@ -309,16 +326,41 @@ std::string Runtime::stackTraceText() const
     return out;
 }
 
+namespace {
+// Exception payload slots shared by every BCL exception type: message at +8,
+// InnerException at +16. Types narrower than a slot simply have no value there.
+constexpr int kExceptionChainDepth = 8;
+}
+
 std::string Runtime::exceptionText(u64 obj) const
 {
     if (!obj) return "<no exception>";
-    u64 header = 0;
-    readGuest<u64>(obj, header);
-    ClrType* type = typeFromId((u32)header);
-    std::string text = type ? type->displayName() : "unknown exception";
-    u64 msg = 0;
-    if (type && type->builtinKind == Builtin::Exception && readGuest<u64>(obj + 8, msg) && msg) {
-        text += ": " + sanitizeForLog(utf16ToUtf8(readString(msg)), 300);
+    std::string text;
+    u64 seen[kExceptionChainDepth] = {};
+    u64 current = obj;
+    for (int depth = 0; current && depth < kExceptionChainDepth; depth++) {
+        for (int i = 0; i < depth; i++) {
+            if (seen[i] == current) return text;  // a self-referential chain would loop
+        }
+        seen[depth] = current;
+        u64 header = 0;
+        if (!readGuest<u64>(current, header)) break;
+        ClrType* type = typeFromId((u32)header);
+        std::string line = type ? type->displayName() : "unknown exception";
+        u64 msg = 0;
+        if (readGuest<u64>(current + 8, msg) && msg) {
+            line += ": " + sanitizeForLog(utf16ToUtf8(readString(msg)), 300);
+        }
+        // Prefix every entry of the chain so a nested failure is never mistaken
+        // for the outer one. The runtime-only TypeInitializationException wrapper
+        // is what makes the outer/inner distinction matter here.
+        text += depth ? "\n  InnerException: " + line : line;
+        // get_InnerException/0 reads +16 and the slot only exists when the
+        // runtime layout reaches it: same rule, one place.
+        if (!type || type->instanceSize < 16) break;
+        u64 inner = 0;
+        if (!readGuest<u64>(current + 16, inner)) break;
+        current = inner;
     }
     return text;
 }
@@ -335,6 +377,112 @@ u64 Runtime::makeException(const std::string& fullTypeName, const std::string& m
         writeGuest<u64>(obj + 8, msg);
     }
     return obj;
+}
+
+u64 Runtime::makeTypeInitializationException(ClrType* type, u64 inner)
+{
+    const std::string name = type ? type->displayName() : std::string("<Module>");
+    const u64 obj = makeException("System.TypeInitializationException",
+                                  "The type initializer for '" + name + "' threw an exception.");
+    if (!obj) return 0;
+    ClrType* t = runtimeTypeOf(obj);
+    if (t) ensureLayout(t);
+    if (t && t->instanceSize >= 16) writeGuest<u64>(obj + 16, inner);
+    return obj;
+}
+
+void Runtime::installExceptionShims()
+{
+    // Array-backed MemoryStream: bcl_io keeps the bytes in a private copy, so a
+    // stream built over the caller's buffer would leave that buffer stale while
+    // the guest reads it directly. Record the array here and publish every write.
+    shims["System.IO.MemoryStream::.ctor/2"] = [](CallContext& c) {
+        MemoryStreamState st;
+        const Value& v = c.args[0];
+        u64 len = 0;
+        if (v.type && v.type->kind == TypeKind::Array && c.rt.readGuest<u64>(v.bits + 16, len)) {
+            st.data.resize((size_t)len);
+            if (len) c.rt.readGuest(v.bits + 24, st.data.data(), (size_t)len);
+            st.array = v.bits;
+            st.arrayCount = len;
+        }
+        c.rt.memoryStreams[c.self] = std::move(st);
+        c.ret = Value{};
+        return true;
+    };
+    shims["System.IO.MemoryStream::.ctor/3"] = [](CallContext& c) {
+        MemoryStreamState st;
+        const Value& v = c.args[0];
+        const s64 index = (s32)(u32)c.args[1].bits;
+        const s64 count = (s32)(u32)c.args[2].bits;
+        u64 len = 0;
+        if (v.type && v.type->kind == TypeKind::Array && c.rt.readGuest<u64>(v.bits + 16, len) &&
+            index >= 0 && count >= 0 && (u64)index <= len && (u64)count <= len - (u64)index) {
+            st.data.resize((size_t)count);
+            if (count) c.rt.readGuest(v.bits + 24 + (u64)index, st.data.data(), (size_t)count);
+            st.array = v.bits;
+            st.arrayOffset = (u64)index;
+            st.arrayCount = (u64)count;
+        }
+        c.rt.memoryStreams[c.self] = std::move(st);
+        c.ret = Value{};
+        return true;
+    };
+    shims["System.IO.MemoryStream::Write/3"] = [](CallContext& c) {
+        auto it = c.rt.memoryStreams.find(c.self);
+        if (it == c.rt.memoryStreams.end()) { c.ret = Value{}; return true; }
+        MemoryStreamState& ms = it->second;
+        const u64 src = c.args[0].bits;
+        const s64 off = (s32)(u32)c.args[1].bits;
+        const s64 count = (s32)(u32)c.args[2].bits;
+        u64 slen = 0;
+        if (!c.rt.readGuest<u64>(src + 16, slen) || off < 0 || count < 0 ||
+            (u64)off > slen || (u64)count > slen - (u64)off) {
+            c.rt.throwManaged("System.ArgumentException", "offset and length were out of bounds");
+            return true;
+        }
+        std::vector<u8> bytes((size_t)count);
+        if (count) c.rt.readGuest(src + 24 + (u64)off, bytes.data(), (size_t)count);
+        if (ms.pos + bytes.size() > ms.data.size()) ms.data.resize(ms.pos + bytes.size());
+        std::memcpy(ms.data.data() + ms.pos, bytes.data(), bytes.size());
+        c.rt.memoryStreamSync(c.self, ms.pos, bytes.data(), bytes.size());
+        ms.pos += bytes.size();
+        c.ret = Value{};
+        return true;
+    };
+    shims["System.IO.MemoryStream::WriteByte/1"] = [](CallContext& c) {
+        auto it = c.rt.memoryStreams.find(c.self);
+        if (it == c.rt.memoryStreams.end()) { c.ret = Value{}; return true; }
+        MemoryStreamState& ms = it->second;
+        const u8 b = (u8)c.args[0].bits;
+        if (ms.pos >= ms.data.size()) ms.data.resize(ms.pos + 1);
+        ms.data[ms.pos] = b;
+        c.rt.memoryStreamSync(c.self, ms.pos, &b, 1);
+        ms.pos++;
+        c.ret = Value{};
+        return true;
+    };
+    // System.Exception owns one payload slot (+8, the message); the failed
+    // initializer wrapper is laid out with a second (+16, InnerException).
+    // Neither belongs to a BCL surface unit: the runtime produces them itself.
+    shims["System.Exception::get_InnerException/0"] = [](CallContext& c) {
+        u64 inner = 0;
+        ClrType* t = c.self ? c.rt.runtimeTypeOf(c.self) : nullptr;
+        if (t) c.rt.ensureLayout(t);
+        if (t && t->instanceSize >= 16) c.rt.readGuest<u64>(c.self + 16, inner);
+        c.ret = Value{inner, c.rt.exceptionType(), false};
+        return true;
+    };
+    // new TypeInitializationException(string, Exception), for a guest that
+    // raises the wrapper itself.
+    shims["System.Exception::.ctor/2"] = [](CallContext& c) {
+        ClrType* t = c.self ? c.rt.runtimeTypeOf(c.self) : nullptr;
+        if (t) c.rt.ensureLayout(t);
+        if (t && t->instanceSize >= 8) c.rt.writeGuest<u64>(c.self + 8, c.args[0].bits);
+        if (t && t->instanceSize >= 16) c.rt.writeGuest<u64>(c.self + 16, c.args[1].bits);
+        c.ret = Value{};
+        return true;
+    };
 }
 
 void Runtime::throwManaged(const std::string& fullTypeName, const std::string& message)

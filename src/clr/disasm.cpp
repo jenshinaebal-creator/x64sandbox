@@ -186,6 +186,14 @@ struct Tables {
         add(0xA3, "ldelem", Operand::Token);
         add(0xA4, "stelem", Operand::Token);
         add(0xA5, "unbox.any", Operand::Token);
+        add(0xB3, "conv.ovf.i1", Operand::None);
+        add(0xB4, "conv.ovf.u1", Operand::None);
+        add(0xB5, "conv.ovf.i2", Operand::None);
+        add(0xB6, "conv.ovf.u2", Operand::None);
+        add(0xB7, "conv.ovf.i4", Operand::None);
+        add(0xB8, "conv.ovf.u4", Operand::None);
+        add(0xB9, "conv.ovf.i8", Operand::None);
+        add(0xBA, "conv.ovf.u8", Operand::None);
         add(0xC2, "refanyval", Operand::Token);
         add(0xC3, "ckfinite", Operand::None);
         add(0xC6, "mkrefany", Operand::Token);
@@ -193,18 +201,22 @@ struct Tables {
         add(0xD1, "conv.u2", Operand::None);
         add(0xD2, "conv.u1", Operand::None);
         add(0xD3, "conv.i", Operand::None);
-        add(0xD4, "conv.ovf.i1", Operand::None);
-        add(0xD5, "conv.ovf.u1", Operand::None);
-        add(0xD6, "conv.ovf.i2", Operand::None);
-        add(0xD7, "conv.ovf.u2", Operand::None);
-        add(0xD8, "conv.ovf.i4", Operand::None);
-        add(0xD9, "conv.ovf.u4", Operand::None);
-        add(0xDA, "conv.ovf.i8", Operand::None);
-        add(0xDB, "conv.ovf.u8", Operand::None);
+        // ECMA-335 Partition III opcode encodings: 0xD4/0xD5 convert to the
+        // native int with overflow checking, and 0xD6-0xDB are the checked
+        // add/mul/sub forms, not conv.ovf variants.
+        add(0xD4, "conv.ovf.i", Operand::None);
+        add(0xD5, "conv.ovf.u", Operand::None);
+        add(0xD6, "add.ovf", Operand::None);
+        add(0xD7, "add.ovf.un", Operand::None);
+        add(0xD8, "mul.ovf", Operand::None);
+        add(0xD9, "mul.ovf.un", Operand::None);
+        add(0xDA, "sub.ovf", Operand::None);
+        add(0xDB, "sub.ovf.un", Operand::None);
         add(0xDC, "endfinally", Operand::None);
         add(0xDD, "leave", Operand::Branch4);
         add(0xDE, "leave.s", Operand::Branch1);
         add(0xDF, "stind.i", Operand::None);
+        add(0xE0, "conv.u", Operand::None);
 
         add2(0x00, "arglist", Operand::None);
         add2(0x01, "ceq", Operand::None);
@@ -360,7 +372,7 @@ bool disassemble(const Metadata& md, const u8* il, u32 size, u32 ip,
 {
     const OpInfo* info = nullptr;
     if (!decode_instruction(il, size, ip, length, info)) {
-        text = "db 0x" + hex(il && ip < size ? il[ip] : 0, 2);
+        text = "db " + hex(il && ip < size ? il[ip] : 0, 2);
         length = 1;
         return false;
     }

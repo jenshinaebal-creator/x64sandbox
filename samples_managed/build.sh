@@ -23,6 +23,10 @@ compile_lib() {
     local out=$1; shift
     "$DOTNET" "$CSC" -nologo -target:library -optimize+ -out:"$OUT/$out" "${REFS[@]}" "$@"
 }
+compile_unsafe() {
+    local out=$1; shift
+    "$DOTNET" "$CSC" -nologo -target:exe -optimize+ -unsafe -out:"$OUT/$out" "${REFS[@]}" "$@"
+}
 
 compile exit7.exe samples_managed/basic/exit7.cs
 compile arith.exe samples_managed/basic/arith.cs
@@ -37,6 +41,20 @@ compile interfaces.exe samples_managed/basic/interfaces.cs
 compile filters.exe samples_managed/basic/filters.cs
 compile enums.exe samples_managed/basic/enums.cs
 compile fieldinit.exe samples_managed/basic/fieldinit.cs
+compile fpcompare.exe samples_managed/basic/fpcompare.cs
+compile ldlenwidth.exe samples_managed/basic/ldlenwidth.cs
+compile_unsafe stackalloc.exe samples_managed/basic/stackalloc.cs
+compile memops.exe samples_managed/basic/memops.cs
+compile_unsafe memlimits.exe samples_managed/basic/memlimits.cs
+python3 scripts/patch-il-fixtures.py "$OUT/memops.exe" \
+    "ProbeCpblkNullDst=16e012001efe17172a" \
+    "ProbeCpblkNullSrc=120016e01efe17172a" \
+    "ProbeCpblkZeroNull=16e016e016fe171d2a" \
+    "ProbeInitblkNullDst=16e0161efe18172a" \
+    "ProbeInitobjNull=16e0fe15????????172a" \
+    "ProbeCpobjNullDst=16e0120070????????172a" \
+    "ProbeCpobjNullSrc=120016e070????????172a" \
+    "ProbeInitLocals=06075808582a"
 compile unsupported.exe samples_managed/basic/unsupported.cs
 compile_lib LibA.dll samples_managed/multi/LibA.cs
 compile_lib LibB.dll samples_managed/multi/LibB.cs

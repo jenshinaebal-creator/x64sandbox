@@ -622,6 +622,36 @@ void retBoxedValue(CallContext& c, ClrType* type, u64 payload)
 // Registered by bcl_winforms.cpp: headless System.Windows.Forms / System.Drawing.
 void installWinFormsShims(
     const std::function<void(const std::string&, std::function<bool(CallContext&)>)>& add);
+// Registered by bcl_reflection.cpp: assembly identity, manifest resources,
+// and System.Resources.ResourceManager.
+void installReflectionShims(
+    const std::function<void(const std::string&, std::function<bool(CallContext&)>)>& add);
+// Registered by bcl_linq.cpp: System.Linq.Enumerable over a lazy sequence.
+void installLinqShims(
+    const std::function<void(const std::string&, std::function<bool(CallContext&)>)>& add);
+// Registered by bcl_io.cpp: streams, binary/text readers and writers over the
+// sandbox filesystem.
+void installIoShims(
+    const std::function<void(const std::string&, std::function<bool(CallContext&)>)>& add);
+// Registered by bcl_threading.cpp: delegate invocation, tasks and wait handles.
+void installThreadingShims(
+    const std::function<void(const std::string&, std::function<bool(CallContext&)>)>& add);
+// Registered by bcl_collections.cpp: List/Dictionary/Array and the enumerator
+// protocol foreach depends on.
+void installCollectionsShims(
+    const std::function<void(const std::string&, std::function<bool(CallContext&)>)>& add);
+// Registered by bcl_text.cpp: String formatting, StringBuilder, Math, Convert,
+// Guid, DateTime and TimeSpan.
+void installTextShims(
+    const std::function<void(const std::string&, std::function<bool(CallContext&)>)>& add);
+// Registered by bcl_buffer.cpp: Buffer/BlockCopy, BitConverter, BitArray, the
+// managed hash algorithms and GC/Environment stubs packers reach for.
+void installBufferShims(
+    const std::function<void(const std::string&, std::function<bool(CallContext&)>)>& add);
+// Registered by bcl_console.cpp: Console mode/colour/cancel, app config, URI,
+// StringReader and the AppContext/IntPtr singletons tools read at startup.
+void installConsoleShims(
+    const std::function<void(const std::string&, std::function<bool(CallContext&)>)>& add);
 
 MethodDesc* Runtime::findMethodByName(ClrType* type, const std::string& name, int paramCount,
                                       bool requireStatic)
@@ -2027,6 +2057,63 @@ void Runtime::installShims()
         retUtf8(c, normPath(c.rt, argUtf8(c, 0)));
         return true;
     });
+    // Windows roots: "C:\", "C:", "\", "\\server\share", or "" for a relative
+    // path. .NET returns null for a null/empty/whitespace path and normalises
+    // the separators that survive the root slice to '\'.
+    addType("System.IO.Path", "GetPathRoot", 1, [](CallContext& c) {
+        const std::string p = argUtf8(c, 0);
+        bool effectivelyEmpty = true;
+        for (char ch : p) {
+            if (ch != ' ') { effectivelyEmpty = false; break; }
+        }
+        if (effectivelyEmpty) { retNullStr(c); return true; }
+        auto isSep = [](char ch) { return ch == '\\' || ch == '/'; };
+        auto isDrive = [](char ch) { return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'); };
+        const size_t n = p.size();
+        size_t rootLen = 0;
+        if (isSep(p[0])) {
+            if (n > 1 && isSep(p[1])) {
+                // UNC: scan past server\share, stopping after the second separator.
+                rootLen = 2;
+                int separatorsLeft = 2;
+                while (rootLen < n && (!isSep(p[rootLen]) || --separatorsLeft > 0)) rootLen++;
+            } else {
+                rootLen = 1;
+            }
+        } else if (n >= 2 && p[1] == ':' && isDrive(p[0])) {
+            rootLen = 2;
+            if (n > 2 && isSep(p[2])) rootLen = 3;
+        }
+        std::string root = p.substr(0, rootLen);
+        bool normalised = true;
+        for (size_t i = 0; i < root.size(); i++) {
+            if (isSep(root[i]) && (root[i] != '\\' ||
+                                   (i > 0 && i + 1 < root.size() && isSep(root[i + 1])))) {
+                normalised = false;
+                break;
+            }
+        }
+        if (normalised) {
+            retUtf8(c, root);
+            return true;
+        }
+        std::string out;
+        size_t start = 0;
+        if (isSep(root[0])) {
+            start = 1;
+            out.push_back('\\');
+        }
+        for (size_t i = start; i < root.size(); i++) {
+            char ch = root[i];
+            if (isSep(ch)) {
+                if (i + 1 < root.size() && isSep(root[i + 1])) continue;
+                ch = '\\';
+            }
+            out.push_back(ch);
+        }
+        retUtf8(c, out);
+        return true;
+    });
     addType("System.IO.Path", "GetTempPath", 0, [](CallContext& c) {
         retUtf8(c, "C:\\Users\\david\\AppData\\Local\\Temp\\");
         return true;
@@ -2399,6 +2486,10 @@ void Runtime::installShims()
             readArray(c.rt, v.bits, len, e, es);
             st.data.resize((size_t)len);
             if (len) c.rt.readGuest(v.bits + 24, st.data.data(), (size_t)len);
+            // A MemoryStream over a caller's byte[] shares it: writes must land
+            // in the guest array or managed code reading it back sees zeros.
+            st.array = v.bits;
+            st.arrayCount = len;
         }
         c.rt.memoryStreams[c.self] = std::move(st);
         retVoid(c);
@@ -3527,6 +3618,49 @@ void Runtime::installShims()
         return true;
     });
 
+    // ---- Security.Principal -------------------------------------------
+    // The emulated token is an ordinary, authenticated interactive user, which
+    // is what a freshly-created Windows account looks like. Nothing here is
+    // elevated, so only User is in role and Administrator (544) answers false.
+    addType("System.Security.Principal.WindowsIdentity", "GetCurrent", 0, [](CallContext& c) {
+        ClrType* t = c.rt.ensureBuiltinType("System.Security.Principal.WindowsIdentity");
+        c.rt.ensureLayout(t);
+        const u64 obj = c.rt.allocObject(t);
+        if (obj) {
+            const std::string name = c.rt.machine().profile().computerName + "\\" +
+                                     c.rt.machine().profile().userName;
+            c.rt.writeGuest<u64>(obj + 8, c.rt.allocString(utf8ToUtf16(name)));
+        }
+        retObj(c, obj, t);
+        return true;
+    });
+    addType("System.Security.Principal.WindowsIdentity", "get_Name", 0, [](CallContext& c) {
+        u64 s = 0;
+        c.rt.readGuest<u64>(c.self + 8, s);
+        retStr(c, c.rt.readString(s));
+        return true;
+    });
+    addType("System.Security.Principal.WindowsIdentity", "get_IsAuthenticated", 0, [](CallContext& c) {
+        retBool(c, c.self != 0);
+        return true;
+    });
+    addType("System.Security.Principal.WindowsPrincipal", ".ctor", 1, [](CallContext& c) {
+        // The token is a constant in this runtime; the constructor's only real
+        // work is the null-identity rejection .NET performs.
+        if (!argAt(c, 0).bits) {
+            c.rt.throwManaged("System.ArgumentNullException", "identity");
+            return true;
+        }
+        retVoid(c);
+        return true;
+    });
+    addType("System.Security.Principal.WindowsPrincipal", "IsInRole", 1, [](CallContext& c) {
+        // WindowsBuiltInRole.User == 545; every other built-in role needs a
+        // privilege this token does not hold.
+        retBool(c, argS32(c, 0) == 545);
+        return true;
+    });
+
     // ---- Marshal / RuntimeHelpers -------------------------------------
     addType("System.Runtime.InteropServices.Marshal", "GetLastWin32Error", 0, [](CallContext& c) {
         retI32(c, (s32)c.rt.lastWin32Error());
@@ -3653,6 +3787,14 @@ void Runtime::installShims()
     });
 
     installWinFormsShims(add);
+    installReflectionShims(add);
+    installLinqShims(add);
+    installIoShims(add);
+    installThreadingShims(add);
+    installCollectionsShims(add);
+    installTextShims(add);
+    installBufferShims(add);
+    installConsoleShims(add);
 }
 
 } // namespace emu::clr

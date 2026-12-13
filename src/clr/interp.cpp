@@ -46,6 +46,21 @@ bool isFloatType(ClrType* t)
     return t && (t->kind == TypeKind::R4 || t->kind == TypeKind::R8);
 }
 
+// ECMA-335 III.3.2/19/50/53/59/62: integer IL instructions operate at the
+// stack type's width, which is int32 for everything narrower than int64 and
+// int64 for int64/native int.
+bool isWideInt(ClrType* t)
+{
+    if (!t) return false;
+    switch (t->kind) {
+    case TypeKind::I8: case TypeKind::U8:
+    case TypeKind::IntPtr: case TypeKind::UIntPtr:
+        return true;
+    default:
+        return false;
+    }
+}
+
 double asDouble(const Value& v, bool uns)
 {
     if (isFloatType(v.type)) {
@@ -89,6 +104,9 @@ int cmpUnsigned(const Value& a, const Value& b)
 }
 
 } // namespace
+
+// Defined in heap.cpp: reads the fat method header's InitLocals flag.
+bool methodInitLocals(MethodDesc* method);
 
 u32 Runtime::valueSize(ClrType* type) const
 {
@@ -467,6 +485,9 @@ bool Runtime::beginUnwind(Frame* from, u64 exception)
             cctorOwner->cctorRunning = false;
             cctorOwner->cctorFailed = true;
             cctorOwner->cctorError = exceptionText(exceptionCopy);
+            // Kept so a later access re-raises the same failure as the
+            // InnerException of a fresh TypeInitializationException.
+            cctorOwner->cctorException = exceptionCopy;
         }
     }
     fault("unhandled managed exception: " + exceptionText(exception));
@@ -673,6 +694,26 @@ bool Runtime::step()
             r = a.bits == b.bits;
         return pushValue(makeInt(primitiveType(Elem::I4), r ? 1 : 0));
     };
+    // ECMA-335 III.3.15-18: branch comparisons honour the operand type. For
+    // r4/r8 operands the comparison is IEEE, so -0.0 equals 0.0 and NaN is
+    // never equal; the `.un` forms also branch when either side is NaN.
+    auto floatBranch = [&](u8 code, const Value& a, const Value& b) -> bool {
+        const double x = asDouble(a, false), y = asDouble(b, false);
+        const bool nan = std::isnan(x) || std::isnan(y);
+        const int base = code >= 0x3B ? (int)(code - 0x3B) : (int)(code - 0x2E);
+        switch (base) {
+        case 0: return !nan && x == y; // beq
+        case 1: return !nan && x >= y; // bge
+        case 2: return !nan && x > y;  // bgt
+        case 3: return !nan && x <= y; // ble
+        case 4: return !nan && x < y;  // blt
+        case 5: return nan || x != y;  // bne.un
+        case 6: return nan || x >= y;  // bge.un
+        case 7: return nan || x > y;   // bgt.un
+        case 8: return nan || x <= y;  // ble.un
+        default: return nan || x < y;  // blt.un
+        }
+    };
     auto doCmp = [&](bool greater, bool unsignedCmp, bool unorderedTrue) -> bool {
         Value b = popValue(), a = popValue();
         bool r = false;
@@ -722,6 +763,13 @@ bool Runtime::step()
                 throwManaged("System.DivideByZeroException", "integer division by zero");
                 return true;
             }
+            // ECMA-335 III.3.19 / III.3.53: the minimum value divided by -1
+            // does not fit the operand width and throws, it does not wrap.
+            const bool wide = isWideInt(a.type) || isWideInt(b.type);
+            if (y == -1 && (wide ? x == INT64_MIN : (s32)x == INT32_MIN)) {
+                throwManaged("System.OverflowException", "integer division overflow");
+                return true;
+            }
             const s64 r = kind == 3 ? (x / y) : (x % y);
             return pushValue(makeInt(a.type, (u64)r));
         }
@@ -750,14 +798,17 @@ bool Runtime::step()
     };
     auto doBit = [&](int kind) -> bool {
         Value b = popValue(), a = popValue();
+        // ECMA-335 III.3.62-64: the shift count is masked to the operand width
+        // (5 bits for int32, 6 bits for int64/native int), never a fixed 0x3F.
+        const s64 shift = asS64(b) & (isWideInt(a.type) ? 63 : 31);
         u64 r = 0;
         switch (kind) {
         case 0: r = a.bits & b.bits; break;
         case 1: r = a.bits | b.bits; break;
         case 2: r = a.bits ^ b.bits; break;
-        case 3: r = a.bits << (asS64(b) & 63); break;
-        case 4: r = (u64)(asS64(a) >> (asS64(b) & 63)); break;
-        case 5: r = asU64(a) >> (asS64(b) & 63); break;
+        case 3: r = a.bits << shift; break;
+        case 4: r = (u64)(asS64(a) >> shift); break;
+        case 5: r = asU64(a) >> shift; break;
         default: break;
         }
         return pushValue(makeInt(a.type, r));
@@ -778,22 +829,111 @@ bool Runtime::step()
             std::memcpy(&bits, &d, 8);
             return pushValue(Value{bits, t});
         }
-        s64 sx = asS64(v);
-        u64 ux = asU64(v);
         bool overflow = false;
         s64 r = 0;
-        switch (target) {
-        case Elem::I1: r = (s8)sx; overflow = checked && (sx < -128 || sx > 127); break;
-        case Elem::U1: r = (u8)ux; overflow = checked && (ux > 255); break;
-        case Elem::I2: r = (s16)sx; overflow = checked && (sx < -32768 || sx > 32767); break;
-        case Elem::U2: case Elem::Char: r = (u16)ux; overflow = checked && (ux > 65535); break;
-        case Elem::I4: r = (s32)sx; overflow = checked && (sx < INT32_MIN || sx > INT32_MAX); break;
-        case Elem::U4: r = (u32)ux; overflow = checked && (ux > UINT32_MAX); break;
-        case Elem::I8: r = (s64)sx; break;
-        case Elem::U8: r = (s64)ux; break;
-        case Elem::I: case Elem::U: r = (s64)ux; break;
-        case Elem::Bool: r = ux ? 1 : 0; break;
-        default: r = (s64)ux; break;
+        if (isFloatType(v.type)) {
+            // ECMA-335 III.3.25-30: conversions from r4/r8 truncate toward
+            // zero. An out-of-range unchecked result is unspecified; .NET
+            // saturates it, and the checked forms throw.
+            const double d = asDouble(v, false);
+            if (checked) {
+                if (!std::isfinite(d)) {
+                    overflow = true;
+                } else {
+                    const double t2 = std::trunc(d);
+                    switch (target) {
+                    case Elem::I1: overflow = t2 < -128.0 || t2 > 127.0; break;
+                    case Elem::U1: overflow = t2 < 0.0 || t2 > 255.0; break;
+                    case Elem::I2: overflow = t2 < -32768.0 || t2 > 32767.0; break;
+                    case Elem::U2: case Elem::Char:
+                        overflow = t2 < 0.0 || t2 > 65535.0; break;
+                    case Elem::I4:
+                        overflow = t2 < -2147483648.0 || t2 > 2147483647.0; break;
+                    case Elem::U4:
+                        overflow = t2 < 0.0 || t2 > 4294967295.0; break;
+                    case Elem::I8: case Elem::I:
+                        overflow = t2 < -9223372036854775808.0 ||
+                                   t2 >= 9223372036854775808.0;
+                        break;
+                    case Elem::U8: case Elem::U:
+                        overflow = t2 < 0.0 || t2 >= 18446744073709551616.0;
+                        break;
+                    default: break;
+                    }
+                    if (!overflow) r = (s64)t2;
+                }
+            } else if (std::isnan(d)) {
+                r = 0;
+            } else if (target == Elem::I8 || target == Elem::I) {
+                r = d >= 9223372036854775808.0 ? INT64_MAX
+                  : d <= -9223372036854775808.0 ? INT64_MIN : (s64)d;
+            } else if (target == Elem::U8 || target == Elem::U) {
+                r = (s64)(d <= 0.0 ? 0ull
+                        : d >= 18446744073709551616.0 ? UINT64_MAX : (u64)d);
+            } else if (target == Elem::U4) {
+                const double t2 = std::trunc(d);
+                r = (s64)(u32)(t2 <= 0.0 ? 0u
+                        : t2 >= 4294967296.0 ? UINT32_MAX : (u32)t2);
+            } else {
+                const double t2 = std::trunc(d);
+                r = (s64)(s32)(t2 >= 2147483648.0 ? INT32_MAX
+                        : t2 < -2147483648.0 ? INT32_MIN : (s64)t2);
+            }
+        } else if (v.address && (target == Elem::I || target == Elem::U)) {
+            // Native-int conversion of a managed pointer keeps its bits.
+            return pushValue(makeInt(t, v.bits));
+        } else {
+            // ECMA-335 III.3.25-30: a signed source sign-extends and an
+            // unsigned one zero-extends before the target width applies, so
+            // conv.u8 of int32 -1 is 0xFFFF_FFFF_FFFF_FFFF. III.3.22-24
+            // (.un forms) reinterpret the source as unsigned.
+            const bool srcUn = unsignedSource;
+            const s64 sv = asS64(v);
+            const u64 uv = asU64(v);
+            const s64 sval = srcUn ? (s64)uv : sv;
+            const u64 uval = srcUn ? uv : (u64)sv;
+            switch (target) {
+            case Elem::I1:
+                r = (s8)sval;
+                overflow = checked && (srcUn ? uv > 127u : (sv < -128 || sv > 127));
+                break;
+            case Elem::U1:
+                r = (u8)uval;
+                overflow = checked && (srcUn ? uv > 255u : (sv < 0 || (u64)sv > 255u));
+                break;
+            case Elem::I2:
+                r = (s16)sval;
+                overflow = checked && (srcUn ? uv > 32767u : (sv < -32768 || sv > 32767));
+                break;
+            case Elem::U2: case Elem::Char:
+                r = (u16)uval;
+                overflow = checked && (srcUn ? uv > 65535u : (sv < 0 || (u64)sv > 65535u));
+                break;
+            case Elem::I4:
+                r = (s32)sval;
+                overflow = checked && (srcUn ? uv > (u64)INT32_MAX
+                                             : (sv < INT32_MIN || sv > INT32_MAX));
+                break;
+            case Elem::U4:
+                r = (u32)uval;
+                overflow = checked && (srcUn ? uv > (u64)UINT32_MAX
+                                             : (sv < 0 || (u64)sv > UINT32_MAX));
+                break;
+            case Elem::I8: case Elem::I:
+                r = sval;
+                overflow = checked && srcUn && uv > (u64)INT64_MAX;
+                break;
+            case Elem::U8: case Elem::U:
+                r = (s64)uval;
+                overflow = checked && !srcUn && sv < 0;
+                break;
+            case Elem::Bool:
+                r = uval ? 1 : 0;
+                break;
+            default:
+                r = (s64)uval;
+                break;
+            }
         }
         if (overflow) {
             throwManaged("System.OverflowException", "checked conversion overflow");
@@ -825,14 +965,20 @@ bool Runtime::step()
         Value v = popValue();
         Value addr = popValue();
         if (!addr.bits) return throwNull("indirect store through null");
-        if (kind >= 0 && kind <= 7) {
-            const Elem e = kind == 0 ? Elem::U1 : kind == 1 ? Elem::U1 : kind == 2 ? Elem::U1
-                           : kind == 3 ? Elem::U1 : kind == 4 ? Elem::U4 : kind == 5 ? Elem::U8
-                           : kind == 6 ? Elem::R4 : Elem::R8;
-            ClrType* t = primitiveType(e);
-            return writeMemoryValue(f, t, addr.bits, v);
+        // ECMA-335 III.3.57-59: the store width follows the opcode, not the
+        // type of the value on the stack.
+        ClrType* t = nullptr;
+        switch (kind) {
+        case 0: t = objectType_; break;                  // stind.ref
+        case 1: t = primitiveType(Elem::I1); break;      // stind.i1
+        case 2: t = primitiveType(Elem::I2); break;      // stind.i2
+        case 3: t = primitiveType(Elem::I4); break;      // stind.i4
+        case 4: t = primitiveType(Elem::I8); break;      // stind.i8
+        case 5: t = primitiveType(Elem::R4); break;      // stind.r4
+        case 6: t = primitiveType(Elem::R8); break;      // stind.r8
+        default: t = primitiveType(Elem::I); break;      // stind.i
         }
-        return writeMemoryValue(f, v.type ? v.type : objectType_, addr.bits, v);
+        return writeMemoryValue(f, t, addr.bits, v);
     };
     auto resolveMethodToken = [&](u32 token) {
         MethodDesc* m = resolveMethod(method->assembly, token, ctx());
@@ -904,12 +1050,19 @@ bool Runtime::step()
             if (target->sig.ret.elem != Elem::Void) return pushValue(ret);
             return true;
         }
-        if (hasSelf && self.type && self.type->isValueType) {
-            if (self.boxed) {
-                self.bits += 8;
-                self.boxed = false;
-                self.address = true;
-            } else if (self.type->isPrimitive && !self.address) {
+        // Unbox before any builtin sees the receiver. `box` pushes the object
+        // handle, but a store/load through a reference-typed slot keeps only the
+        // handle, so the value type is known from the runtime type (selfType),
+        // not from self.type. Reading the handle as the payload reads the header.
+        const bool receivesBoxed = self.boxed ||
+            (self.bits && !self.address && selfType && selfType->isValueType &&
+             !(self.type && self.type->isValueType));
+        if (hasSelf && self.bits && receivesBoxed) {
+            self.bits += 8;
+            self.boxed = false;
+            self.address = true;
+        } else if (hasSelf && self.type && self.type->isValueType) {
+            if (self.type->isPrimitive && !self.address) {
                 const u64 payload = frameAlloc(f, 8, 8);
                 if (!payload) return failOpcode("constrained self arena");
                 writeGuest<u64>(payload, self.bits);
@@ -1061,19 +1214,23 @@ bool Runtime::step()
         s32 d = (s8)readU8();
         Value b = popValue(), a = popValue();
         if (faulted_) return false;
-        const int cmp = (op >= 0x33) ? cmpUnsigned(a, b) : cmpSigned(a, b);
         bool take = false;
-        switch (op) {
-        case 0x2E: take = cmp == 0; break;
-        case 0x2F: take = cmp >= 0; break;
-        case 0x30: take = cmp > 0; break;
-        case 0x31: take = cmp <= 0; break;
-        case 0x32: take = cmp < 0; break;
-        case 0x33: take = cmp != 0; break;
-        case 0x34: take = cmp >= 0; break;
-        case 0x35: take = cmp > 0; break;
-        case 0x36: take = cmp <= 0; break;
-        case 0x37: take = cmp < 0; break;
+        if (isFloatType(a.type) || isFloatType(b.type)) {
+            take = floatBranch(op, a, b);
+        } else {
+            const int cmp = (op >= 0x33) ? cmpUnsigned(a, b) : cmpSigned(a, b);
+            switch (op) {
+            case 0x2E: take = cmp == 0; break;
+            case 0x2F: take = cmp >= 0; break;
+            case 0x30: take = cmp > 0; break;
+            case 0x31: take = cmp <= 0; break;
+            case 0x32: take = cmp < 0; break;
+            case 0x33: take = cmp != 0; break;
+            case 0x34: take = cmp >= 0; break;
+            case 0x35: take = cmp > 0; break;
+            case 0x36: take = cmp <= 0; break;
+            case 0x37: take = cmp < 0; break;
+            }
         }
         f.ip = take ? branchTarget(d) : p;
         return true;
@@ -1090,19 +1247,23 @@ bool Runtime::step()
         s32 d = (s32)readU32();
         Value b = popValue(), a = popValue();
         if (faulted_) return false;
-        const int cmp = (op >= 0x40) ? cmpUnsigned(a, b) : cmpSigned(a, b);
         bool take = false;
-        switch (op) {
-        case 0x3B: take = cmp == 0; break;
-        case 0x3C: take = cmp >= 0; break;
-        case 0x3D: take = cmp > 0; break;
-        case 0x3E: take = cmp <= 0; break;
-        case 0x3F: take = cmp < 0; break;
-        case 0x40: take = cmp != 0; break;
-        case 0x41: take = cmp >= 0; break;
-        case 0x42: take = cmp > 0; break;
-        case 0x43: take = cmp <= 0; break;
-        case 0x44: take = cmp < 0; break;
+        if (isFloatType(a.type) || isFloatType(b.type)) {
+            take = floatBranch(op, a, b);
+        } else {
+            const int cmp = (op >= 0x40) ? cmpUnsigned(a, b) : cmpSigned(a, b);
+            switch (op) {
+            case 0x3B: take = cmp == 0; break;
+            case 0x3C: take = cmp >= 0; break;
+            case 0x3D: take = cmp > 0; break;
+            case 0x3E: take = cmp <= 0; break;
+            case 0x3F: take = cmp < 0; break;
+            case 0x40: take = cmp != 0; break;
+            case 0x41: take = cmp >= 0; break;
+            case 0x42: take = cmp > 0; break;
+            case 0x43: take = cmp <= 0; break;
+            case 0x44: take = cmp < 0; break;
+            }
         }
         f.ip = take ? branchTarget(d) : p;
         return true;
@@ -1111,11 +1272,13 @@ bool Runtime::step()
         u32 n = readU32();
         Value idx = popValue();
         const u32 i = (u32)asS64(idx);
-        if (i >= n) { f.ip = p; return true; }
+        // ECMA-335 III.3.66: delta is relative to the first byte after the
+        // whole jump table, not to the table start (p, already past `n`).
+        if (i >= n) { f.ip = (u32)(p + n * 4); return true; }
         if (!need(n * 4)) return false;
         s32 d = 0;
         std::memcpy(&d, il + p + i * 4, 4);
-        f.ip = (u32)((s64)ip + (s64)(p - ip) + (s64)d);
+        f.ip = (u32)((s64)p + (s64)n * 4 + (s64)d);
         return true;
     }
     case 0x46: case 0x47: case 0x48: case 0x49: case 0x4A:
@@ -1141,7 +1304,29 @@ bool Runtime::step()
     case 0x62: f.ip = p; return doBit(3);
     case 0x63: f.ip = p; return doBit(4);
     case 0x64: f.ip = p; return doBit(5);
-    case 0x65: { Value v = popValue(); f.ip = p; return pushValue(makeInt(v.type, (u64)(-asS64(v)))); }
+    case 0x65: { // neg
+        Value v = popValue();
+        f.ip = p;
+        if (isFloatType(v.type)) {
+            // ECMA-335 III.3.51: neg flips the sign of a floating value; the
+            // integer path below would negate the bit pattern instead.
+            if (v.type->kind == TypeKind::R4) {
+                u32 b = (u32)v.bits;
+                float fv = 0;
+                std::memcpy(&fv, &b, 4);
+                fv = -fv;
+                std::memcpy(&b, &fv, 4);
+                return pushValue(Value{b, v.type});
+            }
+            double dv = 0;
+            std::memcpy(&dv, &v.bits, 8);
+            dv = -dv;
+            u64 b = 0;
+            std::memcpy(&b, &dv, 8);
+            return pushValue(Value{b, v.type});
+        }
+        return pushValue(makeInt(v.type, (u64)(-asS64(v))));
+    }
     case 0x66: { Value v = popValue(); f.ip = p; return pushValue(makeInt(v.type, ~v.bits)); }
     case 0x67: f.ip = p; return convertTo(Elem::I1, false, false);
     case 0x68: f.ip = p; return convertTo(Elem::I2, false, false);
@@ -1159,6 +1344,9 @@ bool Runtime::step()
         ClrType* t = typeOfToken(token);
         f.ip = p;
         if (!t) return failOpcode("cpobj type");
+        // ECMA-335 Partition III cpobj: a null source or destination is a
+        // null reference.
+        if (!src.bits || !dst.bits) return throwNull("cpobj through null");
         ensureLayout(t);
         u32 size = valueSize(t);
         std::vector<u8> tmp(size);
@@ -1404,9 +1592,16 @@ bool Runtime::step()
         f.ip = p;
         return convertTo(op == 0x86 ? Elem::U1 : op == 0x87 ? Elem::U2
                          : op == 0x88 ? Elem::U4 : Elem::U8, true, true);
-    case 0x8A: case 0x8B:
+    case 0x8A: case 0x8B: // conv.ovf.i / conv.ovf.u
         f.ip = p;
-        return convertTo(op == 0x8A ? Elem::I : Elem::U, true, false);
+        return convertTo(op == 0x8A ? Elem::I : Elem::U, false, true);
+    case 0xB3: case 0xB4: case 0xB5: case 0xB6:
+    case 0xB7: case 0xB8: case 0xB9: case 0xBA: // conv.ovf.*
+        f.ip = p;
+        return convertTo(op == 0xB3 ? Elem::I1 : op == 0xB4 ? Elem::U1
+                         : op == 0xB5 ? Elem::I2 : op == 0xB6 ? Elem::U2
+                         : op == 0xB7 ? Elem::I4 : op == 0xB8 ? Elem::U4
+                         : op == 0xB9 ? Elem::I8 : Elem::U8, false, true);
     case 0x8C: { // box
         u32 token = readU32();
         Value v = popValue();
@@ -1633,23 +1828,54 @@ bool Runtime::step()
         const bool uns = (op == 0xD7 || op == 0xD9 || op == 0xDB);
         const bool mul = (op == 0xD8 || op == 0xD9);
         const bool sub = (op == 0xDA || op == 0xDB);
-        if (uns) {
-            const u64 x = asU64(a), y = asU64(b);
-            u64 r = mul ? x * y : sub ? x - y : x + y;
-            bool ovf = mul ? (y && x > UINT64_MAX / y)
-                           : sub ? (y > x)
-                                 : (r < x);
-            if (ovf) { throwManaged("System.OverflowException", "checked arithmetic overflow"); return true; }
-            return pushValue(makeInt(a.type, r));
-        }
-        const s64 x = asS64(a), y = asS64(b);
-        s64 r = 0;
+        // ECMA-335 III.3.2/50/59: add.ovf/mul.ovf/sub.ovf throw only when the
+        // result does not fit the operand width; int32 operands wrap at 32
+        // bits, and the .un forms use unsigned arithmetic.
+        const bool wide = isWideInt(a.type) || isWideInt(b.type);
         bool ovf = false;
-        if (mul) ovf = __builtin_mul_overflow(x, y, &r);
-        else if (sub) ovf = __builtin_sub_overflow(x, y, &r);
-        else ovf = __builtin_add_overflow(x, y, &r);
+        u64 bits = 0;
+        if (uns) {
+            if (wide) {
+                const u64 x = asU64(a), y = asU64(b);
+                u64 r = 0;
+                if (mul) ovf = __builtin_mul_overflow(x, y, &r);
+                else if (sub) ovf = __builtin_sub_overflow(x, y, &r);
+                else ovf = __builtin_add_overflow(x, y, &r);
+                bits = r;
+            } else {
+                const u32 x = (u32)asU64(a), y = (u32)asU64(b);
+                u32 r = 0;
+                if (mul) ovf = __builtin_mul_overflow(x, y, &r);
+                else if (sub) ovf = __builtin_sub_overflow(x, y, &r);
+                else ovf = __builtin_add_overflow(x, y, &r);
+                bits = r;
+            }
+        } else {
+            if (wide) {
+                const s64 x = asS64(a), y = asS64(b);
+                s64 r = 0;
+                if (mul) ovf = __builtin_mul_overflow(x, y, &r);
+                else if (sub) ovf = __builtin_sub_overflow(x, y, &r);
+                else ovf = __builtin_add_overflow(x, y, &r);
+                bits = (u64)r;
+            } else {
+                const s32 x = (s32)asS64(a), y = (s32)asS64(b);
+                s32 r = 0;
+                if (mul) ovf = __builtin_mul_overflow(x, y, &r);
+                else if (sub) ovf = __builtin_sub_overflow(x, y, &r);
+                else ovf = __builtin_add_overflow(x, y, &r);
+                bits = (u64)(s64)r;
+            }
+        }
         if (ovf) { throwManaged("System.OverflowException", "checked arithmetic overflow"); return true; }
-        return pushValue(makeInt(a.type, (u64)r));
+        ClrType* t = a.type ? a.type : primitiveType(Elem::I4);
+        switch (t->kind) {
+        case TypeKind::I1: case TypeKind::U1: bits &= 0xFF; break;
+        case TypeKind::I2: case TypeKind::U2: case TypeKind::Char: bits &= 0xFFFF; break;
+        case TypeKind::I4: case TypeKind::U4: bits = (u64)(s64)(s32)bits; break;
+        default: break;
+        }
+        return pushValue(makeInt(t, bits));
     }
     case 0xDC: { // endfinally
         if (f.unwind == Frame::Unwind::Finally) {
@@ -1685,6 +1911,14 @@ bool Runtime::step()
     case 0xDD: { s32 d = (s32)readU32(); u32 target = branchTarget(d); f.ip = p; f.stack.clear(); std::vector<u32> fins; for (u32 i = 0; i < method->eh.size(); i++) { const EhClause& c = method->eh[i]; if (c.kind != EhKind::Finally) continue; if (!(ip >= c.tryOffset && ip < c.tryOffset + c.tryLength)) continue; if (target >= c.tryOffset && target < c.tryOffset + c.tryLength) continue; fins.push_back(i); } std::stable_sort(fins.begin(), fins.end(), [&](u32 a, u32 b){ return method->eh[a].tryLength < method->eh[b].tryLength; }); if (fins.empty()) { f.ip = target; f.unwind = Frame::Unwind::None; } else { f.unwind = Frame::Unwind::Leave; f.pendingFinallys = fins; f.pendingFinallyIndex = 0; f.leaveTarget = target; f.ip = method->eh[fins[0]].handlerOffset; } return true; }
     case 0xDE: { s32 d = (s8)readU8(); u32 target = branchTarget(d); f.ip = p; f.stack.clear(); std::vector<u32> fins; for (u32 i = 0; i < method->eh.size(); i++) { const EhClause& c = method->eh[i]; if (c.kind != EhKind::Finally) continue; if (!(ip >= c.tryOffset && ip < c.tryOffset + c.tryLength)) continue; if (target >= c.tryOffset && target < c.tryOffset + c.tryLength) continue; fins.push_back(i); } std::stable_sort(fins.begin(), fins.end(), [&](u32 a, u32 b){ return method->eh[a].tryLength < method->eh[b].tryLength; }); if (fins.empty()) { f.ip = target; f.unwind = Frame::Unwind::None; } else { f.unwind = Frame::Unwind::Leave; f.pendingFinallys = fins; f.pendingFinallyIndex = 0; f.leaveTarget = target; f.ip = method->eh[fins[0]].handlerOffset; } return true; }
     case 0xDF: { f.ip = p; return doStind(7); }
+    case 0xE0: { // conv.u
+        // ECMA-335 III.3.30: zero-extend to native unsigned int. A managed
+        // pointer is already native sized and keeps its bits.
+        Value v = popValue();
+        f.ip = p;
+        if (v.address) return pushValue(Value{v.bits, primitiveType(Elem::U)});
+        return pushValue(makeInt(primitiveType(Elem::U), asU64(v)));
+    }
     case 0xFE:
         break;
     default:
@@ -1712,7 +1946,31 @@ bool Runtime::step()
         case 0x0C: { u32 i = readU16(); f.ip = p; return loadLocal(i); }
         case 0x0D: { u32 i = readU16(); f.ip = p; return loadLocalAddr(i); }
         case 0x0E: { u32 i = readU16(); f.ip = p; return storeLocal(i); }
-        case 0x0F: return failOpcode("localloc");
+        case 0x0F: { // localloc
+            Value n = popValue();
+            f.ip = p;
+            if (faulted_) return false;
+            const u64 size = asU64(n);
+            // ECMA-335 III.3.52: the block comes from the local dynamic memory
+            // pool, is aligned for any primitive, and is zeroed when the method
+            // asked for InitLocals. A request the pool cannot satisfy throws
+            // instead of running off the mapped arena.
+            const u64 room = f.arenaEnd > f.arenaTop ? f.arenaEnd - f.arenaTop : 0;
+            if (size > room) {
+                throwManaged("System.StackOverflowException",
+                             "localloc of " + std::to_string(size) + " bytes");
+                return true;
+            }
+            const u64 addr = frameAlloc(f, size ? (u32)size : 1, 8);
+            if (!addr) {
+                throwManaged("System.StackOverflowException", "localloc pool exhausted");
+                return true;
+            }
+            if (size && methodInitLocals(method) &&
+                !machine_.memory().zero(addr, size))
+                return failOpcode("localloc zero");
+            return pushValue(Value{addr, primitiveType(Elem::U)});
+        }
         case 0x11: { // endfilter
             Value r = popValue();
             if (faulted_) return false;
@@ -1738,6 +1996,7 @@ bool Runtime::step()
             f.ip = p;
             ClrType* t = typeOfToken(token);
             if (!t) return failOpcode("initobj type");
+            if (!addr.bits) return throwNull("initobj through null");
             ensureLayout(t);
             const u32 size = valueSize(t);
             std::vector<u8> zero(size, 0);
@@ -1748,6 +2007,9 @@ bool Runtime::step()
             Value n = popValue(), src = popValue(), dst = popValue();
             f.ip = p;
             const u64 count = asU64(n);
+            // ECMA-335 Partition III cpblk: a null source or destination is a
+            // null reference, and a zero-count block touches neither pointer.
+            if (count && (!src.bits || !dst.bits)) return throwNull("cpblk through null");
             if (count > 0x10000000) return failOpcode("cpblk length");
             std::vector<u8> tmp((size_t)count);
             if (count && (!readGuest(src.bits, tmp.data(), (size_t)count) ||
@@ -1759,6 +2021,10 @@ bool Runtime::step()
             Value n = popValue(), val = popValue(), dst = popValue();
             f.ip = p;
             const u64 count = asU64(n);
+            // ECMA-335 Partition III initblk: a null destination with a
+            // non-zero size is a null reference; a zero-size block writes
+            // nothing.
+            if (count && !dst.bits) return throwNull("initblk through null");
             if (count > 0x10000000) return failOpcode("initblk length");
             std::vector<u8> tmp((size_t)count, (u8)val.bits);
             if (count && !writeGuest(dst.bits, tmp.data(), (size_t)count))

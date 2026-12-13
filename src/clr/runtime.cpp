@@ -312,6 +312,10 @@ ClrType* Runtime::ensureBuiltinType(const std::string& fullName)
         {"System.MulticastDelegate", Builtin::Delegate, false, 16, "System.Delegate", false, false, 0},
         {"System.Exception", Builtin::Exception, false, 8, "System.Object", false, false, 0},
         {"System.SystemException", Builtin::Exception, false, 8, "System.Exception", false, false, 0},
+        // 16-byte payload: message at +8, InnerException object at +16. The
+        // failed type initializer wrapper needs both slots (ECMA-335 II.10.5.3).
+        {"System.TypeInitializationException", Builtin::Exception, false, 16,
+         "System.SystemException", false, false, 0},
         {"System.ApplicationException", Builtin::Exception, false, 8, "System.Exception", false, false, 0},
         {"System.NullReferenceException", Builtin::Exception, false, 8, "System.SystemException", false, false, 0},
         {"System.IndexOutOfRangeException", Builtin::Exception, false, 8, "System.SystemException", false, false, 0},
@@ -361,7 +365,15 @@ ClrType* Runtime::ensureBuiltinType(const std::string& fullName)
         fullName == "System.EventHandler" || fullName == "System.ResolveEventHandler" ||
         fullName == "System.AsyncCallback" || fullName == "System.Action" ||
         starts_with(fullName, "System.Action`") || starts_with(fullName, "System.Func`") ||
-        iends_with(fullName, "EventHandler") || iends_with(fullName, "Callback");
+        iends_with(fullName, "EventHandler") || iends_with(fullName, "Callback") ||
+        // Delegate families outside the EventHandler/Callback naming pattern.
+        // The (object, native int) constructor check in findMethodOnType is the
+        // general fallback; these names just get the shape right up front.
+        fullName == "System.Threading.ThreadStart" ||
+        fullName == "System.Threading.ParameterizedThreadStart" ||
+        fullName == "System.Predicate`1" || fullName == "System.Comparison`1" ||
+        fullName == "System.Converter`2" ||
+        fullName == "System.Windows.Forms.MethodInvoker";
     if (!d && !looksDelegate) {
         // Unknown BCL type: create an inert builtin so metadata resolution
         // succeeds, but any method call on it faults with a precise diagnostic.
@@ -733,7 +745,8 @@ void Runtime::ensureLayout(ClrType* type)
     type->layoutRunning = true;
     if (type->builtin && !type->genericDef && type->kind != TypeKind::GenericInst) {
         if (type->isPrimitive) type->instanceSize = (int)(type->size ? type->size : 8);
-        else if (type->builtinKind == Builtin::Exception) type->instanceSize = 8;
+        else if (type->builtinKind == Builtin::Exception)
+            type->instanceSize = type->size > 8 ? (int)type->size : 8;
         else if (type->builtinKind == Builtin::Type) type->instanceSize = 8;
         else if (type->builtinKind == Builtin::Assembly) type->instanceSize = 8;
         else if (type->builtinKind == Builtin::MethodInfo ||
@@ -766,6 +779,11 @@ void Runtime::ensureLayout(ClrType* type)
                 // makeGenericInstance already computed size
                 type->instanceSize = type->size;
             } else {
+                // A generic instantiation reuses the definition's payload size,
+                // so the definition must be laid out first: an unlaid-out
+                // builtin delegate definition reports 0 and hands back an
+                // 8-byte object with no +8/+16 slots.
+                if (!def->layoutDone) ensureLayout(def);
                 type->instanceSize = def->instanceSize;
             }
             type->layoutDone = true;
@@ -849,7 +867,29 @@ void Runtime::ensureLayout(ClrType* type)
         f->flags = fr.flags;
         f->isStatic = (fr.flags & FD_STATIC) != 0;
         f->literal = (fr.flags & FD_LITERAL) != 0;
-        f->size = ftype->isValueType ? (ftype->size ? ftype->size : 8) : 8;
+        // A value-type field's size is only known after its own layout runs.
+        // Before layout the type still reports isValueType == false and size 0,
+        // so the old code fell back to 8 bytes and every following field of the
+        // containing type overlapped the struct's tail. Decide value-type-ness
+        // from the TypeDef's base, which is available before layout.
+        bool fieldValueType = f->type && f->type->isValueType;
+        if (!fieldValueType && f->type && f->type != type && f->type->typeDefRow &&
+            f->type->assembly) {
+            const TypeDefRow ftd = f->type->assembly->md.typeDef(f->type->typeDefRow);
+            if (ftd.extends.valid) {
+                TypeContext fctx;
+                fctx.owner = f->type;
+                fctx.typeArgs = f->type->args;
+                ClrType* fb = typeFromToken(f->type->assembly, ftd.extends.token, fctx);
+                fieldValueType = fb && fb->fullName() == "System.ValueType";
+            }
+        }
+        // A field's value type must be laid out before its size is known, for
+        // instance layout and static storage alike. A field that names the type
+        // being laid out (an enum's own members) is skipped: it would recurse.
+        if (f->type && f->type != type && fieldValueType)
+            ensureLayout(f->type);
+        f->size = fieldValueType ? (f->type->size ? f->type->size : 8) : 8;
         // Literal value.
         for (u32 ci = 1; ci <= assembly->md.rowCount(Table::Constant); ci++) {
             ConstantRow c = assembly->md.constant(ci);
@@ -867,7 +907,6 @@ void Runtime::ensureLayout(ClrType* type)
         assembly->fields[frow] = f;
         if (f->isStatic) continue;
         ownFields.push_back(f);
-        if (f->type->isValueType && f->type->kind == TypeKind::ValueType) ensureLayout(f->type);
         u32 falign = f->size >= 8 ? 8 : f->size;
         if (falign == 0) falign = 1;
         if (falign > maxAlign) maxAlign = falign;
@@ -966,7 +1005,13 @@ bool Runtime::ensureInitialized(ClrType* type, Frame* caller)
     if (!type || type->builtin) return true;
     if (type->cctorState) return true;
     if (type->cctorFailed) {
-        fault("type initializer failed for " + type->displayName() + ": " + type->cctorError);
+        // ECMA-335 II.10.5.3: later access to a failed type re-raises the
+        // failure. It never re-runs the initializer and never ends the run.
+        const u64 again = makeTypeInitializationException(type, type->cctorException);
+        if (again) throwExceptionObject(again);
+        else throwManaged("System.TypeInitializationException",
+                          "The type initializer for '" + type->displayName() +
+                              "' threw an exception.");
         return false;
     }
     if (type->cctorRunning) return true; // recursive static access on the same thread
@@ -991,8 +1036,16 @@ bool Runtime::ensureInitialized(ClrType* type, Frame* caller)
     }
     bool ok = true;
     u64 guard = 0;
-    while (frames_.size() > baseDepth && !faulted_ && !finished_ && pendingException_ == 0) {
-        if (!step()) { ok = false; break; }
+    while (frames_.size() > baseDepth && !faulted_ && !finished_) {
+        const bool stepped = step();
+        if (pendingException_ != 0) {
+            // The initializer's own clauses see its throws first; only what
+            // escapes the whole initializer reaches the triggering instruction.
+            const u64 thrown = pendingException_;
+            if (!beginUnwind(nullptr, thrown)) break;
+            continue;
+        }
+        if (!stepped) { ok = false; break; }
         if (++guard > 20000000ull) {
             fault("type initializer exceeded instruction budget: " + type->displayName());
             ok = false;
@@ -1000,13 +1053,22 @@ bool Runtime::ensureInitialized(ClrType* type, Frame* caller)
         }
     }
     if (pendingException_ != 0) {
-        const std::string text = exceptionText(pendingException_);
-        clearPendingException();
+        // ECMA-335 II.10.5.3: the throw becomes a catchable
+        // System.TypeInitializationException at the triggering instruction,
+        // with the original exception as InnerException.
+        const u64 inner = pendingException_;
+        const std::string text = exceptionText(inner);
+        pendingException_ = 0;
         type->cctorRunning = false;
         type->cctorFailed = true;
         type->cctorError = text;
-        fault("type initializer threw for " + type->displayName() + ": " + text);
+        type->cctorException = inner;
         ok = false;
+        while (frames_.size() > baseDepth) popFrame(nullptr);
+        unwindFloor_ = savedFloor;
+        const u64 wrapper = makeTypeInitializationException(type, inner);
+        pendingException_ = wrapper ? wrapper : inner;
+        return false;
     }
     while (frames_.size() > baseDepth) popFrame(nullptr);
     unwindFloor_ = savedFloor;
@@ -1300,6 +1362,14 @@ FieldDesc* Runtime::resolveField(Assembly* assembly, u32 token, const TypeContex
                 f->hasBuiltinValue = true;
                 f->builtinValue = 0x2B2B2B2B2B2B2B3Full;
             }
+            else if (owner->fullName() == "System.BitConverter" && mr.name == "IsLittleEndian") {
+                // static readonly bool the BCL cctor sets to true on x86/x64.
+                // Builtin types never run a cctor, so the field has no storage:
+                // a plain ldsfld would dereference statics == 0.
+                f->type = primitiveType(Elem::Bool);
+                f->hasBuiltinValue = true;
+                f->builtinValue = 1;
+            }
             return f;
         }
         return nullptr;
@@ -1479,6 +1549,48 @@ MethodDesc* Runtime::instantiateMethod(MethodDesc* def,
     return buildMethod(def->assembly, def->row, def->owner, methodArgs);
 }
 
+namespace {
+
+// ECMA-335 II.14.6: a delegate constructor is always
+// `.ctor(object target, native int method)`.
+bool isDelegateCtorSig(const MethodSig& sig)
+{
+    if (sig.params.size() != 2) return false;
+    const SigType& target = sig.params[0];
+    const bool targetOk = target.elem == Elem::Object || target.elem == Elem::Class;
+    if (!targetOk) return false;
+    if (target.resolvedType && target.resolvedType->fullName() != "System.Object") return false;
+    const SigType& method = sig.params[1];
+    return method.elem == Elem::I || method.elem == Elem::U ||
+           method.elem == Elem::I8 || method.elem == Elem::U8;
+}
+
+// Promote a fabricated BCL type to the delegate shape the interpreter builds
+// (+8 target object, +16 method handle). Sizes are re-derived by ensureLayout
+// from the Delegate builtin branch; a generic instantiation also marks its
+// definition so the definition's payload size is not read as zero.
+void markDelegateType(Runtime& rt, ClrType* type)
+{
+    if (!type) return;
+    ClrType* shapes[2] = {type,
+                          type->kind == TypeKind::GenericInst ? type->genericDef : nullptr};
+    for (ClrType* t : shapes) {
+        if (!t || t->isDelegate) continue;
+        t->isDelegate = true;
+        t->builtinKind = Builtin::Delegate;
+        t->size = 16;
+        t->align = 8;
+        if (t->instanceSize < 16) {
+            t->instanceSize = 16;
+            t->layoutDone = false;
+        }
+        if (!t->base || t->base->fullName() == "System.Object")
+            t->base = rt.ensureBuiltinType("System.MulticastDelegate");
+    }
+}
+
+} // namespace
+
 MethodDesc* Runtime::findMethodOnType(ClrType* type, const std::string& name,
                                       const MethodSig& sig, bool staticCall,
                                       const TypeContext& ctx)
@@ -1486,6 +1598,13 @@ MethodDesc* Runtime::findMethodOnType(ClrType* type, const std::string& name,
     (void)ctx;
     if (!type) return nullptr;
     if (type->builtin || (type->kind == TypeKind::GenericInst && type->builtin)) {
+        // A fabricated BCL type whose .ctor is (object, native int) is a
+        // delegate: ECMA-335 II.14.6 gives every delegate exactly that
+        // constructor, and no other type family shares the shape. Deciding it
+        // from the call-site signature is what makes ANY external delegate
+        // type constructible (Predicate<T>, ThreadStart, MethodInvoker, user
+        // delegates declared in a not-loaded assembly) without a name list.
+        if (name == ".ctor" && isDelegateCtorSig(sig)) markDelegateType(*this, type);
         MethodDesc* m = makeBuiltinMethod(type, name, sig);
         return m;
     }
@@ -1704,9 +1823,14 @@ bool Runtime::invokeDelegate(u64 delegateObj, std::vector<Value> args, Value& re
         throwManaged("System.NullReferenceException", "delegate is null");
         return false;
     }
-    MethodDesc* target = methodFromHandle(delegateMethod(delegateObj));
+    const u64 handle = delegateMethod(delegateObj);
+    MethodDesc* target = methodFromHandle(handle);
     if (!target) {
-        fault("delegate target method handle is invalid");
+        ClrType* owner = runtimeTypeOf(delegateObj);
+        fault("delegate target method handle is invalid: handle " + hex(handle) +
+              " on " + (owner ? owner->displayName() : std::string("<unknown>")) +
+              " (method handle table holds " + std::to_string(methodHandles.size()) +
+              ", target=" + hex(delegateTarget(delegateObj)) + ")");
         return false;
     }
     if (!target->builtin && !target->isStatic) {
@@ -1789,6 +1913,10 @@ bool Runtime::init(std::string& err)
     envVars["ProgramData"] = "C:\\ProgramData";
     envVars["ProgramFiles"] = "C:\\Program Files";
     envVars["CommonProgramFiles"] = "C:\\Program Files\\Common Files";
+    // Later registration wins, so the dedicated units must install after the
+    // base block: bcl_io's MemoryStream shims carry the array write-back the
+    // array-backed ctor needs, and support.cpp's older pair would shadow them.
+    installExceptionShims();
     installShims();
     if (!executeEntry()) {
         if (fault_.empty()) fault_ = "failed to start managed entry point";
@@ -1845,10 +1973,10 @@ bool Runtime::executeEntry()
     }
     if (!pushFrame(m, std::move(args), nullptr)) return false;
     started_ = true;
-    if (!ensureInitialized(m->owner, &frames_.back())) {
-        fault("entry type initializer failed for " + (m->owner ? m->owner->displayName() : "?"));
-        return false;
-    }
+    // The entry type's initializer is not run here. ECMA-335 II.10.5.3 runs it
+    // at the first static access, which the interpreter performs at that
+    // instruction; a host-side pre-run would move a failing initializer's throw
+    // outside the entry body, where its own try/catch cannot see it.
     notice("clr: entry " + m->displayName());
     return true;
 }

@@ -14,6 +14,21 @@ u64 alignUp(u64 v, u64 a)
 }
 }
 
+// ECMA-335 II.15.4.1.4: the fat method header's InitLocals flag (0x10) asks the
+// runtime to zero the frame's locals before the body runs. Tiny headers carry
+// no flags, so they never ask for it.
+bool methodInitLocals(MethodDesc* method)
+{
+    if (!method || method->builtin || !method->assembly) return false;
+    const Metadata& md = method->assembly->md;
+    const MethodDefRow row = md.methodDef(method->row);
+    const u8* p = nullptr;
+    if (row.rva == 0 || !md.rvaPointer(row.rva, 12, p)) return false;
+    const u16 header = (u16)((u16)p[0] | ((u16)p[1] << 8));
+    if ((header & 3) != 3) return false;
+    return (header & 0x10) != 0;
+}
+
 bool Runtime::allocHeap(u64 size, u32 align, u64& out, std::string& err)
 {
     if (size == 0) size = 8;
@@ -230,6 +245,8 @@ bool Runtime::pushFrame(MethodDesc* method, std::vector<Value> args, Value* this
         a.bits = slot;
     }
     f.locals.resize(method->localSigTypes.size());
+    const u64 localsBase = f.arenaTop;
+    const bool initLocals = methodInitLocals(method);
     for (size_t i = 0; i < method->localSigTypes.size(); i++) {
         ClrType* t = nullptr;
         TypeContext ctx;
@@ -248,6 +265,14 @@ bool Runtime::pushFrame(MethodDesc* method, std::vector<Value> args, Value* this
             return false;
         }
         f.locals[i].bits = slot;
+    }
+    if (initLocals && f.arenaTop > localsBase) {
+        // The frame arena is reused after popFrame rewinds it, so a local read
+        // before its first store would otherwise see the previous frame.
+        if (!machine_.memory().zero(localsBase, f.arenaTop - localsBase)) {
+            fault("cannot zero locals of " + method->displayName());
+            return false;
+        }
     }
     frames_.push_back(std::move(f));
     if (frames_.size() <= 64) {
