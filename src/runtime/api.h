@@ -9,6 +9,10 @@
 
 namespace emu {
 
+// The Lua mod host is owned by the runtime; the registry only borrows it, so a
+// forward declaration is enough here and keeps this header Lua-free.
+namespace mods { class ModHost; }
+
 class Machine;
 class Memory;
 
@@ -97,9 +101,43 @@ public:
     std::vector<std::string> modules() const;
     const std::vector<ApiDef>& all() const { return defs_; }
 
+    // Lua mod integration. The host is owned by the runtime and outlives the
+    // registry's use of it; a null host disables overrides.
+    void setModHost(mods::ModHost* h) { modHost_ = h; }
+    mods::ModHost* modHost() const { return modHost_; }
+
+    // Runs a Lua `api.override` for one call before the native handler. Returns
+    // true when a mod claimed the call: `result` is the override return value
+    // and `resultText` is a ready-to-log value string carrying the [mod]
+    // marker. When it returns false the caller runs the native handler and logs
+    // its result as usual. Emulation thread only.
+    bool modOverride(Machine& m, const ApiDef& def, const u64* args, u64& result,
+                     std::string& resultText);
+
+    // Replace a handler for the remainder of the run. Emulation thread only:
+    // the registry is read without locking while the guest executes, so a write
+    // from any other thread races the call path.
+    bool overrideHandler(const std::string& module, const std::string& name,
+                         std::function<u64(Machine&, const u64*)> fn);
+
+    // Register or replace a whole definition, keeping the lookup index in sync.
+    // Emulation thread only, same reason as overrideHandler().
+    bool registerHandler(ApiDef def);
+
 private:
+    // Installs the mod-override guard in front of def.handler so overrides fire
+    // from the existing call path without the runtime having to know about Lua.
+    void wrapHandler(ApiDef& def);
+    size_t indexOf(const std::string& module, const std::string& name) const;
+
     std::vector<ApiDef> defs_;
     std::map<std::string, std::map<std::string, size_t>> index_;
+    mods::ModHost* modHost_ = nullptr;
+    // Set by modOverride() for the call it just claimed, so the wrapped handler
+    // does not dispatch the Lua hook a second time if the caller still invokes
+    // the native handler.
+    std::string modClaimedModule_;
+    std::string modClaimedName_;
 };
 
 void register_kernel32(ApiRegistry& r);

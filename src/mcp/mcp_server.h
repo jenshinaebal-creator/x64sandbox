@@ -4,6 +4,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QObject>
+#include <QPointer>
 #include <QString>
 
 #include <functional>
@@ -22,7 +23,8 @@ bool mcpHandleRpc(const QJsonObject& request,
 class McpServer : public QObject {
     Q_OBJECT
 public:
-    explicit McpServer(EmulatorWorker* worker, QObject* parent = nullptr);
+    explicit McpServer(EmulatorWorker* worker, QObject* guiBridge = nullptr,
+                       QObject* parent = nullptr);
     ~McpServer() override;
 
 public slots:
@@ -55,6 +57,7 @@ private:
     QJsonObject callTool(const QString& name, const QJsonObject& arguments);
 
     EmulatorWorker* worker_ = nullptr;
+    QPointer<QObject> guiBridge_;
     QTcpServer* server_ = nullptr;
     QHash<QTcpSocket*, Connection> connections_;
 };

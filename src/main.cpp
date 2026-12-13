@@ -15,6 +15,7 @@
 #include <QJsonObject>
 #include <QSocketNotifier>
 #include <QMetaType>
+#include <QStringList>
 #include <QTimer>
 
 #include <cstdio>
@@ -24,13 +25,20 @@
 #include <unistd.h>
 
 static int runHeadless(const QString& path, const QString& netResponse = {},
-                       int reportMode = 0)
+                       int reportMode = 0, const QString& modsDir = {},
+                       const QStringList& mods = {})
 {
     emu::Machine machine;
+    if (!modsDir.isEmpty()) machine.setModsDir(modsDir.toStdString());
     std::string err;
     if (!machine.load(path.toStdString(), err)) {
         std::fprintf(stderr, "load failed: %s\n", err.c_str());
         return 1;
+    }
+    for (const QString& mod : mods) {
+        std::string modErr;
+        if (!machine.loadMod(mod.toStdString(), modErr))
+            std::fprintf(stderr, "mod failed: %s\n", modErr.c_str());
     }
     if (!netResponse.isEmpty()) {
         QFile f(netResponse);
@@ -165,23 +173,40 @@ int main(int argc, char** argv)
     for (int i = 1; i < argc; i++)
         if (std::strcmp(argv[i], "--mcp-stdio") == 0) stdioMode = true;
 
-    if (argc >= 2 && std::strcmp(argv[1], "--headless") == 0) {
-        if (argc < 3) {
-            std::fprintf(stderr, "usage: %s --headless <sample.exe> [--net-response <file>]"
-                                 " [--managed-report|--managed-json]\n", argv[0]);
-            return 2;
-        }
+    // --headless is accepted in any position: the sample is the first bare
+    // argument, so `x64sandbox sample.exe --headless` works as documented.
+    int headlessAt = -1;
+    for (int i = 1; i < argc; i++)
+        if (std::strcmp(argv[i], "--headless") == 0) headlessAt = i;
+
+    if (headlessAt > 0) {
+        QString sample;
         QString netResponse;
+        QString modsDir;
+        QStringList mods;
         int reportMode = 0;
-        for (int i = 3; i < argc; i++) {
+        for (int i = 1; i < argc; i++) {
+            if (i == headlessAt) continue;
             if (std::strcmp(argv[i], "--net-response") == 0 && i + 1 < argc)
                 netResponse = QString::fromLocal8Bit(argv[++i]);
+            else if (std::strcmp(argv[i], "--mod") == 0 && i + 1 < argc)
+                mods << QString::fromLocal8Bit(argv[++i]);
+            else if (std::strcmp(argv[i], "--mods-dir") == 0 && i + 1 < argc)
+                modsDir = QString::fromLocal8Bit(argv[++i]);
             else if (std::strcmp(argv[i], "--managed-report") == 0)
                 reportMode = 1;
             else if (std::strcmp(argv[i], "--managed-json") == 0)
                 reportMode = 2;
+            else if (argv[i][0] != '-' && sample.isEmpty())
+                sample = QString::fromLocal8Bit(argv[i]);
         }
-        return runHeadless(QString::fromLocal8Bit(argv[2]), netResponse, reportMode);
+        if (sample.isEmpty()) {
+            std::fprintf(stderr, "usage: %s --headless <sample.exe> [--net-response <file>]"
+                                 " [--mod <path>] [--mods-dir <dir>]"
+                                 " [--managed-report|--managed-json]\n", argv[0]);
+            return 2;
+        }
+        return runHeadless(sample, netResponse, reportMode, modsDir, mods);
     }
 
     if (stdioMode) {
@@ -217,8 +242,10 @@ int main(int argc, char** argv)
 
     QString sample;
     QString screenshot;
+    int screenshotDelay = 3500;
     QString netResponse;
     QString breakAddress;
+    QString decompileTarget;
     QString dumpAllPath;
     bool dumpAllMemory = false;
     int tabIndex = -1;
@@ -231,13 +258,25 @@ int main(int argc, char** argv)
         else if (a == "--mcp-port" && i + 1 < argc)
             qputenv("X64SANDBOX_MCP_PORT", argv[++i]);
         else if (a == "--screenshot" && i + 1 < argc) screenshot = QString::fromLocal8Bit(argv[++i]);
+        else if (a == "--screenshot-delay" && i + 1 < argc) screenshotDelay = QString::fromLocal8Bit(argv[++i]).toInt();
         else if (a == "--net-response" && i + 1 < argc) netResponse = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--break" && i + 1 < argc) breakAddress = QString::fromLocal8Bit(argv[++i]);
+        else if (a == "--decompile" && i + 1 < argc) decompileTarget = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--dump-all" && i + 1 < argc) dumpAllPath = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--dump-all-memory") dumpAllMemory = true;
         else if (a == "--tab" && i + 1 < argc) tabIndex = QString::fromLocal8Bit(argv[++i]).toInt();
         else if (a == "--api-menu-row" && i + 1 < argc)
             apiMenuRow = QString::fromLocal8Bit(argv[++i]).toInt();
+        else if (a == "--mods-dir" && i + 1 < argc)
+            qputenv("X64SANDBOX_MODS_DIR", argv[++i]);
+        else if (a == "--mod" && i + 1 < argc) {
+            // The worker loads the sample before main() sees it again, so the
+            // list rides the environment into Machine::setupModHost().
+            QByteArray list = qgetenv("X64SANDBOX_MODS");
+            if (!list.isEmpty()) list.append(';');
+            list.append(argv[++i]);
+            qputenv("X64SANDBOX_MODS", list);
+        }
         else if (!a.startsWith('-') && sample.isEmpty()) sample = a;
     }
 
@@ -247,19 +286,24 @@ int main(int argc, char** argv)
     window.show();
     if (tabIndex >= 0) window.selectTab(tabIndex);
     if (!sample.isEmpty()) {
-        QTimer::singleShot(0, &window, [&window, sample, breakAddress] {
+        QTimer::singleShot(0, &window, [&window, sample, breakAddress, decompileTarget] {
             window.openSample(sample);
             if (!breakAddress.isEmpty()) {
                 bool ok = false;
                 const quint64 address = breakAddress.toULongLong(&ok, 0);
                 if (ok) window.addBreakpoint(address);
             }
+            if (!decompileTarget.isEmpty()) {
+                bool ok = false;
+                const quint64 address = decompileTarget.toULongLong(&ok, 0);
+                if (ok) window.decompileAddress(address);
+            }
         });
     }
     if (apiMenuRow >= 0 && !screenshot.isEmpty()) {
         // QA helper: pop the API-call context menu and capture it, since a
         // child popup is not part of the main window's grab.
-        QTimer::singleShot(3500, &window, [&window, screenshot, apiMenuRow] {
+        QTimer::singleShot(screenshotDelay, &window, [&window, screenshot, apiMenuRow] {
             QMenu* menu = window.buildApiMenu(apiMenuRow);
             if (!menu) { QApplication::quit(); return; }
             menu->popup(QCursor::pos());
@@ -280,7 +324,7 @@ int main(int argc, char** argv)
             });
         });
     } else if (!screenshot.isEmpty()) {
-        QTimer::singleShot(3500, &window, [&window, screenshot] {
+        QTimer::singleShot(screenshotDelay, &window, [&window, screenshot] {
             window.grab().save(screenshot);
             QApplication::quit();
         });

@@ -16,7 +16,10 @@ Requirements:
 
 - CMake 3.20+
 - A C++20 compiler (GCC 12+ or Clang 15+)
-- Qt 6 Widgets and Network
+- Qt 6 Widgets, Network and Concurrent
+- Capstone (x86 disassembler; `pacman -S capstone` / `apt install libcapstone-dev`)
+- Optional: Ghidra 12.2 + PyGhidra for the decompiler pane. Install with
+  `bash tools/ghidra/setup_ghidra.sh` (downloads under `third_party/`)
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
@@ -45,7 +48,15 @@ Command line:
 
 ## GUI
 
-- **Disassembly** — live trace of executed instructions with RIP and mnemonic.
+- **Disassembly** — an IDA-style static listing plus the live execution trace.
+  The left pane lists discovered functions (entry, exports, import thunks, call
+  targets and prologues); selecting one jumps to its banner and decompiles it.
+  Every call is annotated with its symbol (`call 0x... ; Kernel32!WriteFile`),
+  strings are shown inline, and double-click toggles a breakpoint. `Ctrl+click`
+  follows a branch, `Back`/`Forward` walk the navigation history, and the trace
+  tab keeps the executed-instruction log. With Ghidra installed the right pane
+  shows decompiled C for the selected function and Ghidra's names/prototypes are
+  merged into the listing.
 - **Registers** — GP registers, RIP, RFLAGS, GS/FS bases, MXCSR and XMM values.
 - **Strings** — ASCII and UTF-16 strings currently mapped in guest memory,
   refreshed while the sample runs.
@@ -104,6 +115,32 @@ Command line:
   `GetSystemTimeAsFileTime`, `NtQuerySystemTime`, `Sleep`, `NtDelayExecution`
   all derive from one virtual TSC.
 
+### Static analysis and Ghidra
+
+The disassembly tab decodes every executable section with Capstone, discovers
+function starts from the entry point, PE exports, import thunks, direct call
+targets and prologue patterns, and builds a `sub_<addr>` name map before Ghidra
+is ready. The listing annotates direct calls with the target symbol, resolves
+RIP-relative IAT slots to `Module!Function`, and shows string operands inline.
+A function browser, navigation history, breakpoints and a MCP-visible JSON query
+surface all read the same analysis.
+
+The decompiler panel drives Ghidra headless through `tools/ghidra/ghidra_bridge.py`
+(PyGhidra over a JSON-line pipe). Install it once:
+
+```bash
+bash tools/ghidra/setup_ghidra.sh
+```
+
+The script downloads Ghidra 12.2 into `third_party/`, creates
+`third_party/ghidra-venv`, and fixes the native decompiler's executable bit.
+The GUI and MCP server find it automatically; override with
+`GHIDRA_INSTALL_DIR`, `X64SANDBOX_GHIDRA_DIR` or `X64SANDBOX_GHIDRA_PYTHON`.
+In the GUI, Ghidra analysis runs once per sample in the background; until it
+finishes the listing uses analyzer names and decompile requests wait for the
+session. `--mcp-stdio` starts its private Ghidra session on the first
+`decompile_function` call.
+
 ### MCP daemon
 
 The GUI hosts an MCP (Model Context Protocol) daemon on loopback:
@@ -137,10 +174,13 @@ A typical client entry (Claude Desktop, Cursor, etc.):
 Tools exposed to the model: `load_sample`, `state`, `registers`, `run`,
 `pause`, `step`, `run_until`, `read_memory`, `write_memory`, `memory_map`,
 `modules`, `strings`, `api_calls`, `api_call_args`, `dump_api_call`,
-`disassembly`, `list_files`, `read_file`, `write_file`, `delete_file`,
+`disassembly`, `static_functions`, `static_disassembly`, `xrefs`, `imports`,
+`decompile_function`, `list_files`, `read_file`, `write_file`, `delete_file`,
 `dump_memory`, `set_register`, `allocate_memory`, `protect_memory`,
 `create_thread`, `console_log`. Reads and writes go through the same worker
-thread as the GUI, so the model drives the live sandbox.
+thread as the GUI, so the model drives the live sandbox. Static tools read the
+loaded image on disk and are what you use for unexecuted branches; in GUI mode
+they share the disassembly tab's analysis and Ghidra session.
 
 `api_call_args` resolves one logged call against current guest memory (name,
 kind, raw value, pointer target, size). `dump_api_call` writes the same
@@ -378,15 +418,15 @@ UI features:
 - **Analysis tab** — sample hashes/size/entropy/machine/sections, executed-code
   heatmap, top API call frequency with share, and an indicator table with CSV
   export.
-- **Breakpoints** — double-click a disassembly line or press `Ctrl+B` at RIP.
-  Execution parks *before* the instruction at the address. Breakpoints are
-  persisted per sample and can also be armed over MCP with `set_breakpoints`
-  and inspected with `breakpoints`.
+- **Breakpoints** — double-click a listing, trace or disassembly line or press
+  `Ctrl+B` at RIP. Execution parks *before* the instruction at the address.
+  Breakpoints are persisted per sample and can also be armed over MCP with
+  `set_breakpoints` and inspected with `breakpoints`.
 - **Memory map tab** — page-accurate guest regions with decoded Win32
   protection, executable highlighting, filtering, and jump-to-memory.
 - **Command palette** — `Ctrl+K`, fuzzy search over every action and tab.
-- **Quick filter** — one toolbar field drives the Disassembly, Strings and API
-  Calls views; each view also keeps its own local filter.
+- **Quick filter** — one toolbar field drives the function browser, trace,
+  Strings and API Calls views; each view also keeps its own local filter.
 - **Execution speed** — toolbar selector from 5% to 800% of the default
   instruction budget per tick.
 - **Instruction budget** — the `max instr` field stops a run after that many

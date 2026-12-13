@@ -2,6 +2,7 @@
 
 #include "common/memory.h"
 #include "cpu/cpu.h"
+#include "mods/mod_host.h"
 #include "pe/pe.h"
 #include "runtime/api.h"
 #include "runtime/environment.h"
@@ -232,12 +233,25 @@ public:
 
     ApiRegistry& apis() { return registry_; }
 
+    // Lua mod host. init() opens the interpreter and is called from load();
+    // loadMod()/scanMods() are the entry points main.cpp uses for --mod and
+    // --mods-dir. All state lives here so the GUI only forwards notices.
+    mods::ModHost& mods() { return mods_; }
+    const mods::ModHost& mods() const { return mods_; }
+    bool loadMod(const std::string& path, std::string& err);
+    void scanMods();
+    const std::string& modsDir() const { return modsDir_; }
+    // Overrides the default <program_dir>/luas search path. Must be called
+    // before load(); X64SANDBOX_MODS_DIR is the GUI-side equivalent.
+    void setModsDir(const std::string& dir) { modsDirOverride_ = dir; }
+
 private:
     friend class MachineAccess;
 
     void setupSystemRegions();
     void setupFakeModules();
     bool setupProcess();
+    void setupModHost();
     void setupThreads();
     void annotateFault();
     void autoArmNetworkResponse();
@@ -275,6 +289,10 @@ private:
     CPU cpu_;
     Environment env_;
     ApiRegistry registry_;
+    mods::ModHost mods_;
+    std::string modsDir_;
+    std::string modsDirOverride_;
+    bool modsInited_ = false;
     PeImage image_;
     HostProfile profile_;
 

@@ -486,6 +486,11 @@ void MainWindow::connectWorker()
     connect(worker_, &EmulatorWorker::memoryReadReady, this, &MainWindow::onMemoryRead);
     connect(worker_, &EmulatorWorker::memoryMapReady, this, &MainWindow::onMemoryMap);
     connect(worker_, &EmulatorWorker::logMessage, this, &MainWindow::onLogMessage);
+    // Mod notifications are emitted from the emulation thread; the default
+    // auto-connection queues them onto the GUI thread before Console renders.
+    connect(worker_, &EmulatorWorker::modNotice, this, [this](const QString& text) {
+        if (console_) console_->append("mod", text);
+    });
     connect(worker_, &EmulatorWorker::allDataDumped, this, &MainWindow::onAllDataDumped);
     connect(worker_, &EmulatorWorker::apiDumpReady,
             apicalls_, &ApiCallsTab::setDumpResult);
@@ -541,7 +546,7 @@ void MainWindow::startMcpServer()
     if (!ok || port == 0) port = 8765;
 
     mcpThread_ = new QThread(this);
-    mcp_ = new McpServer(worker_);
+    mcp_ = new McpServer(worker_, this);
     mcp_->moveToThread(mcpThread_);
     connect(mcpThread_, &QThread::started, mcp_, [this, port] { mcp_->start(port); });
     connect(mcpThread_, &QThread::finished, mcp_, &QObject::deleteLater);
@@ -579,6 +584,7 @@ void MainWindow::openSample(const QString& path)
 {
     currentPath_ = path;
     loaded_ = false;
+    pendingDecompile_ = 0;
     faultShown_ = false;
     finished_ = false;
     memoryInitialized_ = false;
@@ -600,6 +606,7 @@ void MainWindow::openSample(const QString& path)
     breakpoints_.clear();
     loadBreakpoints(path);
     disasm_->clearAll();
+    disasm_->clearAnalysis();
     disasm_->setBreakpoints(breakpoints_);
     apicalls_->clearAll();
     strings_->clearAll();
@@ -627,13 +634,17 @@ void MainWindow::openSample(const QString& path)
 void MainWindow::onSampleLoaded(const QString& path, quint64 imageBase,
                                 quint64 entryPoint, quint64 imageSize)
 {
-    Q_UNUSED(path);
     analysis_->setAddressRange(imageBase, imageBase + std::max<quint64>(imageSize, 0x1000));
     memdump_->setDefaultAddress(imageBase);
+    disasm_->setSample(path, imageBase, entryPoint, true);
+    if (pendingDecompile_) {
+        const quint64 address = pendingDecompile_;
+        pendingDecompile_ = 0;
+        disasm_->decompileAddress(address);
+    }
     QMetaObject::invokeMethod(worker_, "requestMemoryRead", Qt::QueuedConnection,
                               Q_ARG(quint64, imageBase), Q_ARG(int, 512));
     QMetaObject::invokeMethod(worker_, "requestMemoryMap", Qt::QueuedConnection);
-    (void)entryPoint;
 }
 
 void MainWindow::onLoaded(const QString& info)
@@ -960,6 +971,29 @@ void MainWindow::addBreakpoint(quint64 address)
     updateActions();
 }
 
+void MainWindow::decompileAddress(quint64 address)
+{
+    if (!address) return;
+    selectTab(0);
+    if (!loaded_ || !disasm_ || !disasm_->hasAnalysis()) {
+        pendingDecompile_ = address;
+        return;
+    }
+    disasm_->decompileAddress(address);
+}
+
+QJsonObject MainWindow::mcpGuiTool(const QString& name, const QJsonObject& args)
+{
+    if (!disasm_)
+        return QJsonObject{{"ok", false}, {"error", "disassembly view unavailable"}};
+    if (name == "static_functions") return disasm_->mcpFunctions(args);
+    if (name == "static_disassembly") return disasm_->mcpDisassembly(args);
+    if (name == "xrefs") return disasm_->mcpXrefs(args);
+    if (name == "imports") return disasm_->mcpImports(args);
+    if (name == "decompile_function") return disasm_->mcpDecompile(args);
+    return QJsonObject{{"ok", false}, {"error", "unknown GUI tool: " + name}};
+}
+
 void MainWindow::toggleBreakpointAtRip()
 {
     if (!loaded_ || finished_ || !lastSnapshot_.rip) return;
@@ -1090,6 +1124,7 @@ void MainWindow::applyTheme(int modeValue)
     theme::apply(*qApp, theme::fromSettingsValue(themeValue_));
     if (console_) console_->setLightTheme(themeValue_ == 1);
     if (analysis_) analysis_->setLightTheme(themeValue_ == 1);
+    if (disasm_) disasm_->applyTheme(themeValue_ == 1);
     if (themeDarkAct_) themeDarkAct_->setChecked(themeValue_ == 0);
     if (themeLightAct_) themeLightAct_->setChecked(themeValue_ == 1);
     QSettings settings;

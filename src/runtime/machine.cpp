@@ -99,6 +99,13 @@ Machine::Machine() : cpu_(mem_)
         traceBuf_.push_back(e);
         traceHistory_.push_back(e);
         if (traceHistory_.size() > 4096) traceHistory_.pop_front();
+        if (modsInited_ && mods_.hasAnyInsnHook()) {
+            mods::Value addr;
+            addr.kind = mods::Value::UInt;
+            addr.u = e.rip;
+            mods::Args args{addr};
+            mods_.dispatch("instruction", args);
+        }
     };
     cpu_.trace = true;
     cpu_.onApiStub = [this](u64 addr) { return handleStub(addr); };
@@ -211,7 +218,105 @@ bool Machine::load(const std::string& path, std::string& err)
     }
     loaded_ = true;
     autoArmNetworkResponse();
+    setupModHost();
     return true;
+}
+
+// Opens the interpreter against <program_dir>/luas and forwards hook output to
+// the Console. The guest memory accessor lets emu.mem.* reach the same sparse
+// pages the CPU executes from.
+void Machine::setupModHost()
+{
+    // --mods-dir wins; the GUI passes it through the environment because the
+    // worker owns the Machine and loads the sample before main() can reach it.
+    modsDir_ = modsDirOverride_;
+    if (modsDir_.empty()) {
+        if (const char* env = std::getenv("X64SANDBOX_MODS_DIR")) modsDir_ = env;
+    }
+    if (modsDir_.empty())
+        modsDir_ = (std::filesystem::path(samplePath_).parent_path() / "luas").string();
+    mods_.setLog([this](const std::string& line) { notice("[mod] " + line); });
+    mods_.setGuestMemory([this](unsigned long long addr, unsigned char* buf,
+                                unsigned long long size, bool read) -> bool {
+        if (size == 0) return true;
+        // The sparse map decides addressability; a rejected access writes
+        // nothing, so the caller never sees a half-filled buffer.
+        if (read) return mem_.read((u64)addr, buf, (size_t)size);
+        return mem_.write((u64)addr, buf, (size_t)size);
+    });
+    mods_.setRegisterAccess([this](const std::string& name, bool write,
+                                   unsigned long long& value) -> bool {
+        static const char* gprNames[16] = {
+            "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+            "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
+        u64* slot = nullptr;
+        if (name == "rip") slot = &cpu_.r.rip;
+        else if (name == "rflags" || name == "eflags") slot = &cpu_.r.rflags;
+        else if (name == "fsbase") slot = &cpu_.r.fsbase;
+        else if (name == "gsbase") slot = &cpu_.r.gsbase;
+        else {
+            for (int i = 0; i < 16; i++) {
+                if (name == gprNames[i]) {
+                    slot = &cpu_.r.gpr[i];
+                    break;
+                }
+            }
+        }
+        if (!slot) return false;
+        if (write) *slot = (u64)value;
+        else value = *slot;
+        return true;
+    });
+    std::string err;
+    modsInited_ = mods_.init(modsDir_, err);
+    if (!modsInited_) {
+        notice("[mod] init failed: " + err);
+        return;
+    }
+    registry_.setModHost(&mods_);
+    mods_.scanDirectory();
+    for (const std::string& name : mods_.names())
+        notice("[mod] loaded " + name);
+    // Extra files named on the command line by the GUI path. ';' and the
+    // platform separator are both accepted; empty entries are ignored.
+    if (const char* list = std::getenv("X64SANDBOX_MODS")) {
+        std::string spec(list);
+        std::string cur;
+        auto flush = [&] {
+            if (cur.empty()) return;
+            std::string modErr;
+            if (!mods_.loadFile(cur, modErr)) notice("[mod] " + modErr);
+            else notice("[mod] loaded " + cur);
+            cur.clear();
+        };
+        for (char c : spec) {
+            if (c == ';' || c == ':') flush();
+            else cur.push_back(c);
+        }
+        flush();
+    }
+}
+
+bool Machine::loadMod(const std::string& path, std::string& err)
+{
+    if (!modsInited_) {
+        setupModHost();
+        if (!modsInited_) { err = "mod host not initialized"; return false; }
+    }
+    if (!mods_.loadFile(path, err)) return false;
+    notice("[mod] loaded " + path);
+    return true;
+}
+
+void Machine::scanMods()
+{
+    if (!modsInited_) {
+        setupModHost();
+        if (!modsInited_) return;
+    }
+    mods_.scanDirectory();
+    for (const std::string& name : mods_.names())
+        notice("[mod] loaded " + name);
 }
 
 void Machine::setupSystemRegions()

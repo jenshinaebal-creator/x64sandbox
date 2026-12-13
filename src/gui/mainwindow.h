@@ -43,11 +43,16 @@ public:
 
     void openSample(const QString& path);
     void addBreakpoint(quint64 address);
+    void decompileAddress(quint64 address);
     void dumpAllDataTo(const QString& path, bool includeMemory);
     void setAutoRun(bool on) { autoRun_ = on; }
     void setNetResponsePath(const QString& p) { netResponsePath_ = p; }
     void selectTab(int index);
     QMenu* buildApiMenu(int row);
+
+public slots:
+    // Dispatched from the MCP server thread over a blocking queued connection.
+    QJsonObject mcpGuiTool(const QString& name, const QJsonObject& args);
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -176,6 +181,7 @@ private:
 
     QString currentPath_;
     QString netResponsePath_;
+    quint64 pendingDecompile_ = 0;
     QString statusColor_;
     bool loaded_ = false;
     bool running_ = false;

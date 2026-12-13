@@ -7,6 +7,7 @@
 #include <QJsonParseError>
 #include <QJsonValue>
 #include <QMetaObject>
+#include <QSet>
 #include <utility>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -96,8 +97,38 @@ QJsonArray mcpToolDefinitions()
                        {"arg_index", prop("integer", "Dump only this argument (-1 = all)")},
                        {"include_binary", prop("boolean", "Also write .bin files (default true)")}},
                       {"seq", "path"}));
-    tools.append(tool("disassembly", "Recent executed instruction trace.",
+    tools.append(tool("disassembly", "Recent executed instruction trace (dynamic, not static).",
                       {{"limit", prop("integer", "Max instructions")}}));
+    tools.append(tool("static_functions",
+                      "List statically discovered functions from the loaded image, with "
+                      "Ghidra/export names, addresses, sizes, xref counts and prototypes.",
+                      {{"filter", prop("string", "Substring filter over name/address/signature")},
+                       {"limit", prop("integer", "Max functions (default 500)")},
+                       {"offset", prop("integer", "Skip this many matches")}}));
+    tools.append(tool("static_disassembly",
+                      "IDA-style static listing with resolved call comments such as "
+                      "'call 0x... ; Kernel32!WriteFile', string annotations and labels. "
+                      "Address defaults to the entry point; function accepts a symbol name.",
+                      {{"address", prop("string", "Guest virtual address (hex)")},
+                       {"function", prop("string", "Function name or substring")},
+                       {"limit", prop("integer", "Max instructions (default 200, max 5000)")},
+                       {"offset", prop("integer", "Skip this many instructions")}}));
+    tools.append(tool("xrefs",
+                      "Callers, callees and imported APIs referenced by one function.",
+                      {{"address", prop("string", "Guest virtual address (hex)")},
+                       {"function", prop("string", "Function name or substring")}}));
+    tools.append(tool("imports",
+                      "List PE import slots with module!name, IAT address and the jmp thunks "
+                      "that reference each slot.",
+                      {{"filter", prop("string", "Substring filter over module/name")},
+                       {"limit", prop("integer", "Max imports (default 500)")}}));
+    tools.append(tool("decompile_function",
+                      "Decompile one function with the Ghidra decompiler running in the GUI. "
+                      "The first call may wait for Ghidra analysis (typically 20-60s).",
+                      {{"address", prop("string", "Guest virtual address (hex)")},
+                       {"function", prop("string", "Function name or substring")},
+                       {"refresh", prop("boolean", "Ignore the cached decompilation")},
+                       {"timeout_ms", prop("integer", "Total wait budget (default 120000)")}}));
     tools.append(tool("list_files", "List the virtual sandbox filesystem.", {}));
     tools.append(tool("read_file", "Read a sandbox file (returns base64 and text).",
                       {{"path", prop("string", "Windows path inside the sandbox")}},
@@ -141,6 +172,21 @@ QJsonArray mcpToolDefinitions()
     tools.append(tool("console_log", "Read the emulator console log buffer.",
                       {{"limit", prop("integer", "Max lines")},
                        {"filter", prop("string", "Optional substring filter")}}));
+    tools.append(tool("write_lua",
+                      "Write a Lua mod under <program_dir>/luas and load it now.",
+                      {{"path", prop("string", "Relative file name, default <name>.lua")},
+                       {"name", prop("string", "Mod name used for reload")},
+                       {"source", prop("string", "Lua source text")},
+                       {"reload", prop("boolean", "Reload after writing (default true)")}},
+                      QJsonArray{"name", "source"}));
+    tools.append(tool("load_lua", "Load a Lua mod by name or from inline source.",
+                      {{"name", prop("string", "Mod name; also the file stem")},
+                       {"source", prop("string", "Inline Lua source; overrides the file")}},
+                      {"name"}));
+    tools.append(tool("list_mods", "List loaded Lua mods and the luas directory.", {}));
+    tools.append(tool("mod_status", "Mod host state: directory, loaded names, hook activity.", {}));
+    tools.append(tool("reload_mod", "Re-run a loaded Lua mod by name.",
+                      {{"name", prop("string", "Mod name")}}, {"name"}));
     return tools;
 }
 
@@ -172,8 +218,9 @@ bool mcpHandleRpc(const QJsonObject& request,
             {"capabilities", QJsonObject{{"tools", QJsonObject{{"listChanged", false}}}}},
             {"serverInfo", QJsonObject{{"name", "x64sandbox"}, {"version", "2.0"}}},
             {"instructions",
-             "Windows x64 malware analysis sandbox. Use state, disassembly, api_calls, "
-             "read_memory and the file tools to inspect and drive the guest."}});
+             "Windows x64 malware analysis sandbox. Use state, api_calls, disassembly "
+             "(executed trace), static_functions, static_disassembly and decompile_function "
+             "to inspect the sample; read_memory and the file tools drive the guest."}});
         return true;
     }
     if (method == "ping") {
@@ -212,8 +259,8 @@ bool mcpHandleRpc(const QJsonObject& request,
     return true;
 }
 
-McpServer::McpServer(EmulatorWorker* worker, QObject* parent)
-    : QObject(parent), worker_(worker)
+McpServer::McpServer(EmulatorWorker* worker, QObject* guiBridge, QObject* parent)
+    : QObject(parent), worker_(worker), guiBridge_(guiBridge)
 {
 }
 
@@ -370,6 +417,19 @@ void McpServer::processRequest(QTcpSocket* socket)
     }
 
     auto call = [this](const QString& name, const QJsonObject& args) {
+        static const QSet<QString> guiTools = {
+            "static_functions", "static_disassembly", "xrefs", "imports",
+            "decompile_function",
+        };
+        if (guiTools.contains(name) && guiBridge_) {
+            QJsonObject result;
+            const bool invoked = QMetaObject::invokeMethod(
+                guiBridge_, "mcpGuiTool", Qt::BlockingQueuedConnection,
+                Q_RETURN_ARG(QJsonObject, result),
+                Q_ARG(QString, name), Q_ARG(QJsonObject, args));
+            if (!invoked) return mcpError("GUI bridge did not accept the call");
+            return result;
+        }
         QJsonObject result;
         if (!worker_) return mcpError("emulator worker unavailable");
         bool invoked = QMetaObject::invokeMethod(

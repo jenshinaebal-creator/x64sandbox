@@ -1,6 +1,13 @@
 #include "runtime/api.h"
 #include "runtime/machine.h"
 
+#if __has_include("mods/mod_host.h")
+#include "mods/mod_host.h"
+#define EMU_API_HAS_MOD_HOST 1
+#else
+#define EMU_API_HAS_MOD_HOST 0
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -53,6 +60,9 @@ void ApiRegistry::add(ApiDef def)
     size_t idx = defs_.size();
     std::string mod = lower_ascii(def.module);
     std::string nm = lower_ascii(def.name);
+    // One guard in front of the native handler keeps the mod-override path
+    // available from the existing call site without touching handleStub.
+    wrapHandler(def);
     index_[mod][nm] = idx;
     defs_.push_back(std::move(def));
 }
@@ -96,6 +106,123 @@ std::vector<std::string> ApiRegistry::modules() const
     std::vector<std::string> out;
     for (auto& kv : index_) out.push_back(kv.first);
     return out;
+}
+
+// ------------------------------------------------------------- mod hooks
+
+size_t ApiRegistry::indexOf(const std::string& module, const std::string& name) const
+{
+    // find() owns the alias rules (Zw->Nt, kernel32/kernelbase, unique name),
+    // so resolve through it and recover the slot by pointer arithmetic. The
+    // vector is contiguous and only grows through add(), which never moves a
+    // slot after find(); callers are emulation-thread only.
+    const ApiDef* def = find(module, name);
+    if (!def || defs_.empty()) return static_cast<size_t>(-1);
+    return static_cast<size_t>(def - defs_.data());
+}
+
+bool ApiRegistry::modOverride(Machine& m, const ApiDef& def, const u64* args,
+                              u64& result, std::string& resultText)
+{
+#if EMU_API_HAS_MOD_HOST
+    if (!modHost_ || !modHost_->hasApiOverride(def.module, def.name)) return false;
+    // lua_api.cpp's apiHook() stores the callback under apiKey(module, name);
+    // dispatch("api") resolves that key from the first two arguments.
+    mods::Args call;
+    mods::Value module;
+    module.kind = mods::Value::Str;
+    module.s = def.module;
+    mods::Value name;
+    name.kind = mods::Value::Str;
+    name.s = def.name;
+    call.push_back(std::move(module));
+    call.push_back(std::move(name));
+    for (int i = 0; i < 16; i++) {
+        mods::Value arg;
+        arg.kind = mods::Value::UInt;
+        arg.u = args ? args[i] : 0;
+        call.push_back(std::move(arg));
+    }
+    mods::Result r = modHost_->dispatch("api", call);
+    if (!r.handled) return false;
+    result = 0;
+    if (!r.values.empty()) {
+        const mods::Value& v = r.values.front();
+        if (v.kind == mods::Value::UInt) result = v.u;
+        else if (v.kind == mods::Value::Int) result = (u64)v.i;
+        else if (v.kind == mods::Value::Bool) result = v.b ? 1 : 0;
+        else if (v.kind == mods::Value::Double) result = (u64)v.d;
+    }
+    std::ostringstream text;
+    text << "[mod] " << def.module << "!" << def.name << " -> 0x" << std::hex
+         << result;
+    resultText = text.str();
+    modClaimedModule_ = lower_ascii(def.module);
+    modClaimedName_ = lower_ascii(def.name);
+    (void)m;
+    return true;
+#else
+    (void)m;
+    (void)def;
+    (void)args;
+    (void)result;
+    (void)resultText;
+    return false;
+#endif
+}
+
+void ApiRegistry::wrapHandler(ApiDef& def)
+{
+    auto native = std::move(def.handler);
+    const std::string module = def.module;
+    const std::string name = def.name;
+    def.handler = [this, module, name, native](Machine& m, const u64* argv) -> u64 {
+        const bool claimed =
+            modClaimedModule_ == lower_ascii(module) &&
+            modClaimedName_ == lower_ascii(name);
+        if (!claimed) {
+            ApiDef probe;
+            probe.module = module;
+            probe.name = name;
+            u64 result = 0;
+            std::string text;
+            if (modOverride(m, probe, argv, result, text)) {
+                // The caller (handleStub) logs its own result text, so the
+                // probe result is only the return value. Clear the marker so
+                // the next unrelated call is not treated as pre-claimed.
+                modClaimedModule_.clear();
+                modClaimedName_.clear();
+                return result;
+            }
+        }
+        modClaimedModule_.clear();
+        modClaimedName_.clear();
+        return native ? native(m, argv) : 0;
+    };
+}
+
+bool ApiRegistry::overrideHandler(const std::string& module,
+                                  const std::string& name,
+                                  std::function<u64(Machine&, const u64*)> fn)
+{
+    const size_t idx = indexOf(module, name);
+    if (idx == static_cast<size_t>(-1)) return false;
+    defs_[idx].handler = std::move(fn);
+    return true;
+}
+
+bool ApiRegistry::registerHandler(ApiDef def)
+{
+    const size_t idx = indexOf(def.module, def.name);
+    if (idx == static_cast<size_t>(-1)) {
+        add(std::move(def));
+        return true;
+    }
+    // Keep the slot stable so wrappers holding a probe by module/name keep
+    // resolving to this definition.
+    defs_[idx] = std::move(def);
+    index_[lower_ascii(defs_[idx].module)][lower_ascii(defs_[idx].name)] = idx;
+    return true;
 }
 
 // ---------------------------------------------------------------- syscalls

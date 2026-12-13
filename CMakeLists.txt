@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(x64sandbox LANGUAGES CXX)
+project(x64sandbox LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,8 +11,17 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets Network)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Network Concurrent)
 find_package(Threads REQUIRED)
+
+# Static disassembly uses Capstone for the IDA-style listing. The Ghidra
+# decompiler is an optional runtime dependency resolved by GhidraClient.
+find_path(CAPSTONE_INCLUDE_DIR capstone/capstone.h)
+find_library(CAPSTONE_LIBRARY NAMES capstone)
+if(NOT CAPSTONE_INCLUDE_DIR OR NOT CAPSTONE_LIBRARY)
+    message(FATAL_ERROR "capstone is required for the disassembly view "
+                        "(install capstone or set CAPSTONE_INCLUDE_DIR/CAPSTONE_LIBRARY)")
+endif()
 
 # CLR metadata, signature and disassembly layer. Kept Qt-free so the report
 # tool and the headless metadata tests can link it without the GUI.
@@ -35,6 +44,7 @@ add_library(clr_runtime STATIC
     src/clr/heap.cpp
     src/clr/interp.cpp
     src/clr/bcl.cpp
+    src/clr/bcl_winforms.cpp
     src/clr/pinvoke.cpp
 )
 target_include_directories(clr_runtime PUBLIC src)
@@ -43,6 +53,40 @@ if(MSVC)
     target_compile_options(clr_runtime PRIVATE /W4 /permissive-)
 else()
     target_compile_options(clr_runtime PRIVATE -Wall -Wextra -Wno-unused-parameter -fno-exceptions)
+endif()
+
+# Vendored Lua 5.4.7 built as one translation unit (see lua54_one.c). Kept in
+# its own static target so the interpreter is linked exactly once and only the
+# mod layer pays for it.
+add_library(lua54 STATIC
+    third_party/lua/lua54_one.c
+)
+target_include_directories(lua54 PUBLIC third_party/lua)
+set_target_properties(lua54 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(MSVC)
+    target_compile_definitions(lua54 PRIVATE LUA_BUILD_AS_DLL=0)
+elseif(APPLE)
+    target_compile_definitions(lua54 PRIVATE LUA_USE_MACOSX)
+elseif(UNIX)
+    target_compile_definitions(lua54 PRIVATE LUA_USE_LINUX)
+endif()
+if(UNIX)
+    target_link_libraries(lua54 PUBLIC ${CMAKE_DL_LIBS})
+endif()
+
+# Qt-free Lua mod host: hook registry, safe-mode dispatch and the `emu` table.
+# Deliberately separate from clr_runtime so the CLR interpreter never links the
+# embedded scripting engine.
+add_library(mods STATIC
+    src/mods/mod_host.cpp
+    src/mods/lua_api.cpp
+)
+target_include_directories(mods PUBLIC src third_party third_party/lua)
+target_link_libraries(mods PUBLIC lua54)
+if(MSVC)
+    target_compile_options(mods PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(mods PRIVATE -Wall -Wextra -Wno-unused-parameter -fno-exceptions)
 endif()
 
 add_executable(mdreport
@@ -102,11 +146,17 @@ add_executable(x64sandbox
     src/gui/apicalls_tab.cpp
     src/gui/hexview.cpp
     src/gui/console_tab.cpp
+    src/ida/analysis.cpp
+    src/ida/query.cpp
+    src/ida/ghidra_client.cpp
     src/mcp/mcp_server.cpp
 )
 
-target_include_directories(x64sandbox PRIVATE src)
-target_link_libraries(x64sandbox PRIVATE Qt6::Widgets Qt6::Network Threads::Threads clr_runtime)
+target_include_directories(x64sandbox PRIVATE src third_party third_party/lua ${CAPSTONE_INCLUDE_DIR})
+target_link_libraries(x64sandbox PRIVATE Qt6::Widgets Qt6::Network Qt6::Concurrent
+                      Threads::Threads clr_runtime mods ${CAPSTONE_LIBRARY})
+target_compile_definitions(x64sandbox PRIVATE
+    X64SANDBOX_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 if(MSVC)
     target_compile_options(x64sandbox PRIVATE /W4 /permissive-)

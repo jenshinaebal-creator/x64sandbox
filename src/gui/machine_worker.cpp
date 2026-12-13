@@ -1,5 +1,9 @@
 #include "gui/machine_worker.h"
 
+#include "ida/analysis.h"
+#include "ida/ghidra_client.h"
+#include "ida/query.h"
+#include "mods/mod_host.h"
 #include "runtime/machine.h"
 
 #include <QDateTime>
@@ -36,6 +40,20 @@ void EmulatorWorker::log(const QString& level, const QString& text)
 void EmulatorWorker::appendLog(const QString& level, const QString& text)
 {
     log(level, text);
+}
+
+// Console-side pump for mod output. ui.notify payloads travel on their own
+// queued signal; everything else keeps the historical "net" channel so the
+// log ordering and colouring do not shift for existing notice producers.
+void EmulatorWorker::drainModNotices()
+{
+    if (!machine_) return;
+    static const std::string kUiNotify = "[mod] ui.notify";
+    for (const std::string& n : machine_->takeNotices()) {
+        QString text = QString::fromStdString(n);
+        if (n.rfind(kUiNotify, 0) == 0) emit modNotice(text);
+        else log("net", text);
+    }
 }
 
 void EmulatorWorker::initialize()
@@ -610,6 +628,52 @@ static QString mcpStr(const QJsonObject& o, const char* key, const QString& def 
     return v.isString() ? v.toString() : def;
 }
 
+// Lua mods live beside the sample, under luas/. The mod host may have been
+// pointed elsewhere by --mods-dir; the MCP tools follow the sample directory
+// because that is what the tool descriptions promise.
+static QString modsRootDir(const emu::Machine& m)
+{
+    return QFileInfo(QString::fromStdString(m.samplePath())).absolutePath() + "/luas";
+}
+
+// Rejects absolute paths, ".." components and anything that cleans to a path
+// outside the luas root. Every component is checked, so a name like "a..b.lua"
+// still passes while "../escape.lua" does not.
+static bool safeModPath(const QString& root, const QString& rel, QString& out,
+                        QString& err)
+{
+    if (rel.isEmpty()) {
+        err = "path is required";
+        return false;
+    }
+    if (QDir::isAbsolutePath(rel)) {
+        err = "absolute paths are not allowed";
+        return false;
+    }
+    for (const QString& part : rel.split('/')) {
+        if (part == "..") {
+            err = "path escapes the luas directory";
+            return false;
+        }
+    }
+    const QString canonRoot = QDir::cleanPath(QDir(root).absolutePath());
+    const QString canon = QDir::cleanPath(QDir(root).absoluteFilePath(rel));
+    if (canon != canonRoot && !canon.startsWith(canonRoot + '/')) {
+        err = "path escapes the luas directory";
+        return false;
+    }
+    out = canon;
+    return true;
+}
+
+static QJsonArray modNamesJson(const emu::mods::ModHost& host)
+{
+    QJsonArray names;
+    for (const std::string& n : host.names())
+        names.append(QString::fromStdString(n));
+    return names;
+}
+
 static qint64 mcpInt(const QJsonObject& o, const char* key, qint64 def = 0)
 {
     QJsonValue v = o.value(key);
@@ -1156,6 +1220,93 @@ QJsonObject EmulatorWorker::machineStateJson() const
     return o;
 }
 
+std::shared_ptr<ida::Analysis> EmulatorWorker::ensureStaticAnalysis()
+{
+    if (!machine_) return {};
+    QString path = QString::fromStdString(machine_->samplePath());
+    if (path.isEmpty()) return {};
+    path = QFileInfo(path).absoluteFilePath();
+    const quint64 base = machine_->imageBase();
+    if (!staticAnalysis_ || staticAnalysisPath_ != path || staticAnalysisBase_ != base) {
+        staticAnalysis_ = ida::analyzeFile(path, base);
+        staticAnalysisPath_ = path;
+        staticAnalysisBase_ = base;
+        if (staticAnalysis_ && !staticAnalysis_->valid)
+            log("warn", "static analysis produced no decodable instructions");
+    }
+    return staticAnalysis_;
+}
+
+QJsonObject EmulatorWorker::staticTool(const QString& tool, const QJsonObject& args)
+{
+    const auto analysis = ensureStaticAnalysis();
+    if (!analysis) return mcpErr("static analysis unavailable for the current sample");
+    if (tool == "static_functions") return ida::functionsQuery(*analysis, args);
+    if (tool == "static_disassembly") return ida::disassemblyQuery(*analysis, args);
+    if (tool == "xrefs") return ida::xrefsQuery(*analysis, args);
+    if (tool == "imports") return ida::importsQuery(*analysis, args);
+    return mcpErr("unknown static tool: " + tool);
+}
+
+QJsonObject EmulatorWorker::decompileTool(const QJsonObject& args)
+{
+    const auto analysis = ensureStaticAnalysis();
+    if (!analysis) return mcpErr("static analysis unavailable for the current sample");
+    const int timeout = std::clamp(args.value("timeout_ms").toInt(120000), 5000, 180000);
+
+    auto ensureGhidra = [this]() -> QString {
+        // The worker only reaches this path in --mcp-stdio mode. The GUI MCP
+        // server routes decompile_function to the disassembly tab's session.
+        if (!ghidra_) {
+            ghidra_ = new GhidraClient(this);
+            connect(ghidra_, &GhidraClient::symbolsReady, this,
+                    [this](const QHash<quint64, QString>& names,
+                           const QHash<quint64, QString>& signatures) {
+                        if (staticAnalysis_)
+                            ida::applyGhidraSymbols(*staticAnalysis_, names, signatures);
+                    });
+        }
+        const QString path =
+            QFileInfo(QString::fromStdString(machine_->samplePath())).absoluteFilePath();
+        ghidra_->openSample(path, machine_->imageBase());
+        if (!ghidra_->available())
+            return ghidra_->statusText() +
+                   (ghidra_->detailText().isEmpty() ? QString()
+                                                    : ": " + ghidra_->detailText());
+        return {};
+    };
+
+    QString error;
+    quint64 query = ida::resolveAddressQuery(*analysis, args, &error);
+    const bool nameQuery = !args.contains("address") &&
+                           (!args.value("function").toString().isEmpty() ||
+                            !args.value("name").toString().isEmpty());
+    if (!query && nameQuery) {
+        if (const QString ghidraError = ensureGhidra(); !ghidraError.isEmpty())
+            return mcpErr(ghidraError);
+        QString waitError;
+        if (!ghidra_->waitUntilReady(timeout, &waitError)) return mcpErr(waitError);
+        query = ida::resolveAddressQuery(*analysis, args, &error);
+    }
+    if (!query) return mcpErr(error);
+    const ida::Function* fn = analysis->functionContaining(query);
+    if (!fn) return mcpErr(mcpHex(query) + " is not inside a function");
+    const quint64 start = fn->start;
+
+    if (const QString ghidraError = ensureGhidra(); !ghidraError.isEmpty())
+        return mcpErr(ghidraError);
+    const QString code = ghidra_->decompileBlocking(start, timeout, &error);
+    if (code.isEmpty()) return mcpErr(error);
+
+    QJsonObject out;
+    out["ok"] = true;
+    out["address"] = mcpHex(start);
+    out["name"] = fn->name;
+    out["signature"] = fn->signature;
+    out["code"] = code;
+    return out;
+}
+
 QJsonObject EmulatorWorker::mcpTool(const QString& tool, const QJsonObject& args)
 {
     if (tool == "load_sample") {
@@ -1528,6 +1679,93 @@ QJsonObject EmulatorWorker::mcpTool(const QString& tool, const QJsonObject& args
         return mcpOk(QJsonObject{{"lines", arr}});
     }
 
+    if (tool == "static_functions" || tool == "static_disassembly" ||
+        tool == "xrefs" || tool == "imports")
+        return staticTool(tool, args);
+
+    if (tool == "decompile_function") return decompileTool(args);
+
+    // ---- Lua mod tools ----------------------------------------------------
+    if (tool == "write_lua") {
+        const QString name = mcpStr(args, "name");
+        if (name.isEmpty()) return mcpErr("name is required");
+        QString source = mcpStr(args, "source");
+        if (source.isEmpty()) return mcpErr("source is required");
+        // Bound the write: a mod is a chunk, not a payload drop.
+        constexpr int kMaxSource = 1024 * 1024;
+        if (source.size() > kMaxSource) return mcpErr("source exceeds 1 MiB");
+        const QString root = modsRootDir(*machine_);
+        QString rel = mcpStr(args, "path");
+        if (rel.isEmpty()) rel = name + ".lua";
+        QString abs;
+        QString pathErr;
+        if (!safeModPath(root, rel, abs, pathErr)) return mcpErr(pathErr);
+        QDir().mkpath(QFileInfo(abs).absolutePath());
+        QFile file(abs);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            return mcpErr("cannot write " + abs);
+        file.write(source.toUtf8());
+        file.close();
+        if (!mcpBool(args, "reload", true)) {
+            return mcpOk(QJsonObject{{"path", abs},
+                                     {"mods", modNamesJson(machine_->mods())}});
+        }
+        std::string err;
+        if (!machine_->loadMod(abs.toStdString(), err))
+            return mcpErr(QString::fromStdString(err));
+        return mcpOk(QJsonObject{{"path", abs},
+                                 {"mods", modNamesJson(machine_->mods())}});
+    }
+
+    if (tool == "load_lua") {
+        const QString name = mcpStr(args, "name");
+        if (name.isEmpty()) return mcpErr("name is required");
+        const QString source = mcpStr(args, "source");
+        std::string err;
+        if (!source.isEmpty()) {
+            if (source.size() > 1024 * 1024)
+                return mcpErr("source exceeds 1 MiB");
+            if (!machine_->mods().loadSource(name.toStdString(),
+                                             source.toStdString(), err))
+                return mcpErr(QString::fromStdString(err));
+        } else {
+            const QString root = modsRootDir(*machine_);
+            const QString rel = name.endsWith(".lua") ? name : name + ".lua";
+            QString abs;
+            QString pathErr;
+            if (!safeModPath(root, rel, abs, pathErr)) return mcpErr(pathErr);
+            if (!QFileInfo::exists(abs)) return mcpErr("no such mod: " + rel);
+            if (!machine_->loadMod(abs.toStdString(), err))
+                return mcpErr(QString::fromStdString(err));
+        }
+        return mcpOk(QJsonObject{{"mods", modNamesJson(machine_->mods())}});
+    }
+
+    if (tool == "list_mods") {
+        return mcpOk(QJsonObject{{"luas_dir", modsRootDir(*machine_)},
+                                 {"mods", modNamesJson(machine_->mods())}});
+    }
+
+    if (tool == "mod_status") {
+        // state() is non-const; the worker owns a mutable Machine, so take the
+        // host by non-const reference instead of adding a const overload.
+        emu::mods::ModHost& host = machine_->mods();
+        return mcpOk(QJsonObject{
+            {"luas_dir", modsRootDir(*machine_)},
+            {"initialized", host.state() != nullptr},
+            {"mods", modNamesJson(host)},
+            {"instruction_hooks", host.hasAnyInsnHook()}});
+    }
+
+    if (tool == "reload_mod") {
+        const QString name = mcpStr(args, "name");
+        if (name.isEmpty()) return mcpErr("name is required");
+        std::string err;
+        if (!machine_->mods().reload(name.toStdString(), err))
+            return mcpErr(QString::fromStdString(err));
+        return mcpOk(QJsonObject{{"mods", modNamesJson(machine_->mods())}});
+    }
+
     return mcpErr("unknown tool: " + tool);
 }
 
@@ -1587,8 +1825,7 @@ void EmulatorWorker::onTick()
         if (budget > 0) machine_->runSlice(budget);
         // Drain network notices before the exit line so the console reads in
         // the order things actually happened.
-        for (const std::string& n : machine_->takeNotices())
-            log("net", QString::fromStdString(n));
+        drainModNotices();
         if (machine_->faulted()) {
             running_ = false;
             log("error", "execution fault: " + QString::fromStdString(machine_->error()));
@@ -1622,8 +1859,7 @@ void EmulatorWorker::onTick()
         lastTraceMs_ = now;
         auto trace = machine_->takeTrace();
         emitTrace(trace);
-        for (const std::string& n : machine_->takeNotices())
-            log("net", QString::fromStdString(n));
+        drainModNotices();
         auto calls = machine_->takeApiCalls();
         if (!calls.empty()) {
             QVector<ApiRecord> out;
