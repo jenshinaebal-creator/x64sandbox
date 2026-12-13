@@ -172,6 +172,129 @@ void Runtime::fault(const std::string& message)
     frameTop_ = frameBase_;
 }
 
+std::string Runtime::methodIdentity(const MethodDesc* method) const
+{
+    if (!method) return "?";
+    std::string typeName;
+    if (method->owner) {
+        typeName = method->owner->fullName();
+        // Fabricated external types keep their identity in the type cache key.
+        if (typeName.empty()) {
+            typeName = method->owner->key;
+            const std::string prefix = "builtin:";
+            if (typeName.rfind(prefix, 0) == 0) typeName = typeName.substr(prefix.size());
+        }
+    }
+    if (typeName.empty()) return method->name.empty() ? std::string("?") : method->name;
+    return typeName + "::" + method->name;
+}
+
+mods::ModHost* Runtime::modHost()
+{
+    mods::ModHost& host = machine_.mods();
+    // One pointer compare while Lua is closed; the emulation path stays free.
+    if (!host.state()) return nullptr;
+    return &host;
+}
+
+mods::Value Runtime::toModValue(const Value& v)
+{
+    mods::Value out;
+    const ClrType* t = v.type;
+    if (!t) {
+        out.kind = mods::Value::UInt;
+        out.u = v.bits;
+        return out;
+    }
+    switch (t->kind) {
+    case TypeKind::Bool:
+        out.kind = mods::Value::Bool;
+        out.b = v.bits != 0;
+        break;
+    case TypeKind::I1: case TypeKind::I2: case TypeKind::I4: case TypeKind::I8:
+    case TypeKind::IntPtr:
+        out.kind = mods::Value::Int;
+        out.i = (long long)v.bits;
+        break;
+    case TypeKind::R4: {
+        float f = 0;
+        const u32 bits = (u32)v.bits;
+        std::memcpy(&f, &bits, 4);
+        out.kind = mods::Value::Double;
+        out.d = (double)f;
+        break;
+    }
+    case TypeKind::R8: {
+        double d = 0;
+        std::memcpy(&d, &v.bits, 8);
+        out.kind = mods::Value::Double;
+        out.d = d;
+        break;
+    }
+    case TypeKind::String:
+        out.kind = mods::Value::Str;
+        out.s = v.bits ? utf16ToUtf8(readString(v.bits)) : std::string();
+        break;
+    default:
+        out.kind = mods::Value::UInt;
+        out.u = v.bits;
+        break;
+    }
+    return out;
+}
+
+Value Runtime::fromModValue(const mods::Value& v)
+{
+    switch (v.kind) {
+    case mods::Value::Nil: return Value{};
+    case mods::Value::Bool: return Value{(u64)(v.b ? 1 : 0), primitiveType(Elem::Bool)};
+    case mods::Value::Int: return Value{(u64)v.i, primitiveType(Elem::I8)};
+    case mods::Value::UInt: return Value{v.u, primitiveType(Elem::U8)};
+    case mods::Value::Double: {
+        u64 bits = 0;
+        std::memcpy(&bits, &v.d, 8);
+        return Value{bits, primitiveType(Elem::R8)};
+    }
+    case mods::Value::Str:
+        return Value{allocString(utf8ToUtf16(v.s)), stringType_, false};
+    }
+    return Value{};
+}
+
+bool Runtime::faultUnsupportedBuiltin(MethodDesc* method, const Frame* caller, u32 siteToken,
+                                      u32 siteIp)
+{
+    if (!method) return false;
+    std::string text = "unsupported BCL method " + methodIdentity(method) + " token ";
+    // Builtin declarations have no MethodDef token of their own; the MemberRef
+    // (or MethodSpec/MethodDef) token the resolver started from is the real one.
+    u32 declToken = method->declToken ? method->declToken : method->token;
+    if (!declToken) declToken = siteToken;
+    text += hex(declToken);
+    if (!declToken) {
+        // Nothing in the metadata named this declaration: log the raw row once so
+        // the next report can point at the reader that lost it.
+        std::string table = "none";
+        if (method->declTable) {
+            table = std::to_string(method->declTable);
+            if (method->assembly)
+                table = method->assembly->md.tableName((Table)method->declTable);
+        }
+        notice("clr: builtin declaration without token: " + methodIdentity(method) +
+               " table=" + table + " rid=" + std::to_string(method->declRid) +
+               " key=" + method->key);
+    }
+    const Frame* site = caller;
+    if (!site && !frames_.empty()) site = &frames_.back();
+    // Callers inside step() pass the call instruction's own offset; out-of-band
+    // callers fall back to the frame's resume offset.
+    const u32 siteOffset = caller ? siteIp : (site ? site->ip : 0u);
+    text += " (site " + methodIdentity(site ? site->method : nullptr) + " IL_" +
+            hex(siteOffset, 4) + ")";
+    fault(text);
+    return false;
+}
+
 std::string Runtime::stackTraceText() const
 {
     std::string out;
@@ -315,6 +438,8 @@ bool Runtime::invokeManagedSync(MethodDesc* method, u64 self, std::vector<Value>
     if (!method) return false;
     if (faulted_) return false;
     if (method->builtin) {
+        if (!method->shim)
+            return faultUnsupportedBuiltin(method, nullptr, method->declToken, 0);
         Value selfValue{self, method->owner, false};
         return invokeBuiltin(method, selfValue, args, out);
     }
@@ -359,6 +484,8 @@ bool Runtime::callMethod(MethodDesc* method, u64 self, std::vector<Value> args, 
     if (sync) return invokeManagedSync(method, self, std::move(args), ret);
     if (!method) return false;
     if (method->builtin) {
+        if (!method->shim)
+            return faultUnsupportedBuiltin(method, nullptr, method->declToken, 0);
         Value selfValue{self, method->owner, false};
         return invokeBuiltin(method, selfValue, args, ret);
     }

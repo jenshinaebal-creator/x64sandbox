@@ -510,6 +510,42 @@ bool Runtime::step()
         fault("IL past end in " + method->displayName() + " at IL_" + hex_pad(ip, 4));
         return false;
     }
+    // Lua mods may replace the whole method on entry. nil (or no hook) runs the
+    // IL body; any other value is handed back to the caller exactly like a ret.
+    if (!f.entryHooked) {
+        f.entryHooked = true;
+        if (mods::ModHost* host = modHost()) {
+            if (method->token && host->hasKey("il_override", std::to_string(method->token))) {
+                mods::Args args;
+                args.reserve(f.args.size() + 1);
+                mods::Value tokenValue;
+                tokenValue.kind = mods::Value::UInt;
+                tokenValue.u = method->token;
+                args.push_back(std::move(tokenValue));
+                for (const Value& a : f.args) args.push_back(toModValue(a));
+                mods::Result r = host->dispatch("il_override", args);
+                if (r.handled && !r.values.empty() &&
+                    r.values[0].kind != mods::Value::Nil) {
+                    const bool hasReturn = method->sig.ret.elem != Elem::Void;
+                    const bool syncTop = (frames_.size() == syncBase_ + 1);
+                    const Value rv = hasReturn ? fromModValue(r.values[0]) : Value{};
+                    popFrame(nullptr);
+                    if (syncTop) {
+                        lastReturn_ = rv;
+                        hasLastReturn_ = true;
+                        return true;
+                    }
+                    if (frames_.empty()) {
+                        finished_ = true;
+                        exitCode_ = hasReturn ? (u32)(asS64(rv) & 0xFFFFFFFF) : 0;
+                        return true;
+                    }
+                    if (hasReturn) frames_.back().stack.push_back(rv);
+                    return true;
+                }
+            }
+        }
+    }
     f.lastIp = ip;
     const u8 op = il[ip];
     u8 op2 = 0;
@@ -807,6 +843,15 @@ bool Runtime::step()
         }
         return m;
     };
+    // Builtin targets without a registered shim must report the real declaration
+    // identity; invokeBuiltin alone only knows the fabricated 0x0 token.
+    auto invokeBuiltinChecked = [&](MethodDesc* target, const Value& self,
+                                    std::vector<Value>& args, Value& ret,
+                                    u32 siteToken, u32 siteIp) -> bool {
+        if (target->builtin && !target->shim)
+            return faultUnsupportedBuiltin(target, &f, siteToken, siteIp);
+        return invokeBuiltin(target, self, args, ret);
+    };
     auto doCall = [&](bool virt) -> bool {
         u32 token = readU32();
         if (faulted_) return false;
@@ -878,7 +923,7 @@ bool Runtime::step()
             Value ret;
             Value selfArg = self;
             if (!hasSelf) selfArg = Value{};
-            if (!invokeBuiltin(target, selfArg, args, ret)) return false;
+            if (!invokeBuiltinChecked(target, selfArg, args, ret, token, ip)) return false;
             if (target->sig.ret.elem != Elem::Void && target->name != ".ctor") return pushValue(ret);
             return true;
         }
@@ -889,6 +934,34 @@ bool Runtime::step()
         if (!callMethod(target, 0, std::move(args), nullRet, false)) return false;
         return true;
     };
+
+    // Lua mods observing one IL opcode. nil leaves the built-in dispatch alone;
+    // any other value becomes the opcode's result and the instruction is skipped.
+    if (mods::ModHost* host = modHost()) {
+        if (host->hasIlHook(op)) {
+            mods::Args args;
+            args.reserve(3);
+            mods::Value opValue;
+            opValue.kind = mods::Value::UInt;
+            opValue.u = op;
+            args.push_back(std::move(opValue));
+            mods::Value tokenValue;
+            tokenValue.kind = mods::Value::UInt;
+            tokenValue.u = method->token;
+            args.push_back(std::move(tokenValue));
+            mods::Value ipValue;
+            ipValue.kind = mods::Value::UInt;
+            ipValue.u = ip;
+            args.push_back(std::move(ipValue));
+            mods::Result r = host->dispatch("il_opcode", args);
+            if (r.handled && !r.values.empty() && r.values[0].kind != mods::Value::Nil) {
+                u32 length = 0;
+                const OpInfo* info = nullptr;
+                f.ip = decode_instruction(il, ilSize, ip, length, info) ? ip + length : p;
+                return pushValue(fromModValue(r.values[0]));
+            }
+        }
+    }
 
     switch (op) {
     case 0x00: // nop
@@ -1156,7 +1229,7 @@ bool Runtime::step()
             if (!pushValue(Value{payload, owner, false})) return false;
             if (ctor->builtin) {
                 Value ret;
-                if (!invokeBuiltin(ctor, thisV, args, ret)) return false;
+                if (!invokeBuiltinChecked(ctor, thisV, args, ret, token, ip)) return false;
                 return true;
             }
             return pushFrame(ctor, std::move(args), &thisV);
@@ -1164,7 +1237,7 @@ bool Runtime::step()
         if (owner == stringType_) {
             Value ret;
             Value noSelf{};
-            if (!invokeBuiltin(ctor, noSelf, args, ret)) return false;
+            if (!invokeBuiltinChecked(ctor, noSelf, args, ret, token, ip)) return false;
             return pushValue(ret);
         }
         const u64 obj = allocObject(owner);
@@ -1173,7 +1246,7 @@ bool Runtime::step()
         if (!pushValue(thisV)) return false;
         if (ctor->builtin) {
             Value ret;
-            if (!invokeBuiltin(ctor, thisV, args, ret)) return false;
+            if (!invokeBuiltinChecked(ctor, thisV, args, ret, token, ip)) return false;
             return true;
         }
         return pushFrame(ctor, std::move(args), &thisV);

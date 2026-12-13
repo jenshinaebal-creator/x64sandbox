@@ -681,6 +681,80 @@ static void test_bmi()
           r.cpu.r.gpr[RAX] == 0x01000000ull, "rorx");
 }
 
+static bool nop_override(CPU& cpu)
+{
+    cpu.r.gpr[RAX] = 0x1234;
+    return true;
+}
+
+static void test_dispatch_split()
+{
+    // nop; mov rax, 5; add rax, 7; jmp +3; nop nop nop; mov rcx, 9
+    Rig r(true);
+    r.bytes(0x1000, {0x90});
+    r.bytes(0x1001, {0x48, 0xB8, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+    r.bytes(0x100B, {0x48, 0x83, 0xC0, 0x07});
+    r.bytes(0x100F, {0xEB, 0x03});
+    r.bytes(0x1011, {0x90, 0x90, 0x90});
+    r.bytes(0x1014, {0x48, 0xB9, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+    r.reset(0x1000);
+    for (int i = 0; i < 5; i++) check(r.step(), "split pipeline step");
+    check(r.cpu.r.gpr[RAX] == 12, "split pipeline add");
+    check(r.cpu.r.gpr[RCX] == 9, "split pipeline jmp target");
+    check(r.cpu.r.rip == 0x101E, "split pipeline rip");
+    check(r.cpu.instructions() == 5, "split pipeline instruction count");
+    check(!r.cpu.zf() && !r.cpu.cf(), "split pipeline flags");
+}
+
+static void test_handler_table()
+{
+    Rig r(true);
+    r.bytes(0x1000, {0x90, 0x90});
+    r.reset(0x1000);
+
+    check(r.cpu.handlerAt(HMAP_LEGACY, 0x90) != nullptr, "legacy table populated");
+    check(r.cpu.handlerAt(HMAP_0F, 0x10) != nullptr, "0F table populated");
+    check(!r.cpu.setHandler(9, 0, &nop_override), "setHandler rejects bad map");
+    check(!r.cpu.setHandler(HMAP_LEGACY, 256, &nop_override), "setHandler rejects bad index");
+    check(!r.cpu.setHandler(HMAP_LEGACY, 0, nullptr), "setHandler rejects null");
+
+    check(r.cpu.setHandler(HMAP_LEGACY, 0x90, &nop_override), "setHandler installs override");
+    check(r.step(), "overridden nop steps");
+    check(r.cpu.r.gpr[RAX] == 0x1234, "override body ran");
+    check(r.cpu.r.rip == 0x1001, "override advanced rip by one byte");
+    check(r.cpu.instructions() == 1, "override counted as instruction");
+
+    r.cpu.resetHandler(HMAP_LEGACY, 0x90);
+    check(r.cpu.handlerAt(HMAP_LEGACY, 0x90) != &nop_override, "resetHandler clears override");
+    r.cpu.r.gpr[RAX] = 0;
+    check(r.step(), "restored nop steps");
+    check(r.cpu.r.gpr[RAX] == 0, "restored nop body ran");
+    check(r.cpu.r.rip == 0x1002, "restored nop advanced rip");
+}
+
+static void test_instruction_hook()
+{
+    Rig r(true);
+    r.bytes(0x1000, {0x90, 0x90, 0x90});
+    r.reset(0x1000);
+
+    r.cpu.onInstructionHook = [](CPU& cpu) { cpu.r.rip += 1; return true; };
+    r.cpu.hasInstructionHooks = true;
+    check(r.step(), "hook consumes step");
+    check(r.cpu.r.rip == 0x1001, "hook advanced rip");
+    check(r.cpu.instructions() == 0, "hook consumed instruction count");
+
+    r.cpu.onInstructionHook = [](CPU&) { return false; };
+    check(r.step(), "hook declines step");
+    check(r.cpu.r.rip == 0x1002, "declined hook let the nop run");
+    check(r.cpu.instructions() == 1, "declined hook counted the nop");
+
+    r.cpu.hasInstructionHooks = false;
+    check(r.step(), "hook disabled step");
+    check(r.cpu.r.rip == 0x1003, "disabled hook let the nop run");
+    check(r.cpu.instructions() == 2, "disabled hook counted the nop");
+}
+
 int main()
 {
     test_flags_table();
@@ -695,6 +769,9 @@ int main()
     test_simd_misc();
     test_bmi();
     test_far64();
+    test_dispatch_split();
+    test_handler_table();
+    test_instruction_hook();
     std::printf("%s failures=%d\n", failures ? "FAILED" : "OK", failures);
     return failures ? 1 : 0;
 }

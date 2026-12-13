@@ -1394,20 +1394,65 @@ MethodDesc* Runtime::makeBuiltinMethod(ClrType* owner, const std::string& name,
     m->isCctor = name == ".cctor";
     m->typeArgs = owner ? owner->args : std::vector<ClrType*>{};
     m->key = key;
-    std::string shimKey;
+    // Shim lookups key on the declaring type's full name. A fabricated external
+    // type can lack the namespace/name split, so fall back to the type cache key
+    // ("builtin:<full name>") before giving up on the lookup.
+    auto shimTypeName = [](ClrType* t) -> std::string {
+        if (!t) return {};
+        std::string full = t->fullName();
+        if (!full.empty()) return full;
+        const std::string prefix = "builtin:";
+        if (t->key.rfind(prefix, 0) == 0) return t->key.substr(prefix.size());
+        return {};
+    };
+    auto findShim = [&](ClrType* t) -> std::function<bool(CallContext&)> {
+        const std::string typeName = shimTypeName(t);
+        if (typeName.empty()) return {};
+        const std::string shimKey = typeName + "::" + name;
+        auto sit = shims.find(shimKey + "/" + std::to_string(sig.params.size()));
+        if (sit != shims.end()) return sit->second;
+        // Permissive fallback: a shim registered under the bare full name still
+        // binds, so an arity-only mismatch cannot turn into a missing BCL fault.
+        auto nit = shims.find(shimKey);
+        if (nit != shims.end()) return nit->second;
+        // A Lua mod may claim the signature-free key. The body runs on the
+        // emulation thread; nil means void, any other value is the return value.
+        if (mods::ModHost* host = modHost()) {
+            if (host->hasBclShim(shimKey)) {
+                return [this, shimKey](CallContext& c) -> bool {
+                    mods::ModHost* live = modHost();
+                    if (!live) return false;
+                    mods::Args args;
+                    args.reserve(c.args.size() + 2);
+                    mods::Value key;
+                    key.kind = mods::Value::Str;
+                    key.s = shimKey;
+                    args.push_back(std::move(key));
+                    if (!c.method->isStatic) {
+                        Value selfValue;
+                        selfValue.bits = c.self;
+                        selfValue.type = c.owner;
+                        selfValue.boxed = c.selfBoxed;
+                        args.push_back(toModValue(selfValue));
+                    }
+                    for (const Value& a : c.args) args.push_back(toModValue(a));
+                    mods::Result r = live->dispatch("bcl_shim", args);
+                    if (!r.handled || r.values.empty()) return false;
+                    c.ret = fromModValue(r.values[0]);
+                    return true;
+                };
+            }
+        }
+        return {};
+    };
     if (owner) {
         ClrType* shimOwner = owner->genericDef ? owner->genericDef : owner;
-        shimKey = shimOwner->fullName() + "::" + name + "/" +
-                  std::to_string(sig.params.size());
+        m->shim = findShim(shimOwner);
+        if (!m->shim && shimOwner != owner) m->shim = findShim(owner);
     }
-    auto sit = shims.find(shimKey);
-    if (sit != shims.end()) m->shim = sit->second;
     if (!m->shim && owner) {
         for (ClrType* base = owner->base; base && !m->shim; base = base->base) {
-            const std::string k = base->fullName() + "::" + name + "/" +
-                                  std::to_string(sig.params.size());
-            auto bit = shims.find(k);
-            if (bit != shims.end()) m->shim = bit->second;
+            m->shim = findShim(base);
         }
     }
     methodCache[key] = m;
@@ -1573,6 +1618,13 @@ MethodDesc* Runtime::resolveMemberRef(Assembly* assembly, u32 row, const TypeCon
         fault("unsupported method " + parent->displayName() + "::" + mr.name +
               " (memberref token " + hex(token_of(Table::MemberRef, row)) + ")");
         return nullptr;
+    }
+    // Fabricated/builtin declarations carry no MethodDef token; keep the source
+    // MemberRef token so a missing shim can name the real row.
+    if (method->builtin && method->declToken == 0) {
+        method->declToken = token_of(Table::MemberRef, row);
+        method->declTable = (u32)Table::MemberRef;
+        method->declRid = row;
     }
     if (!method->builtin && method->owner != parent &&
         parent->kind == TypeKind::GenericInst) {

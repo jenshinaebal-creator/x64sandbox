@@ -8,6 +8,11 @@
 
 namespace emu {
 
+namespace detail {
+struct DecodeCtx;
+struct RM;
+} // namespace detail
+
 struct Xmm {
     u64 lo = 0, hi = 0;
     // AVX upper 128 bits. Legacy SSE only touches lo/hi; VEX.128 writes zero
@@ -64,9 +69,28 @@ struct TraceEntry {
     u64 seq = 0;
 };
 
+// Instruction handler tables. Every opcode map is a flat 256-entry table of
+// raw function pointers: one lookup per instruction, no allocation, no
+// std::function. A mod replaces a single entry (or a whole map) and the
+// dispatcher never notices.
+//
+//   0 = legacy one-byte map
+//   1 = 0F map
+//   2 = 0F 38 map
+//   3 = 0F 3A map
+enum HandlerMap : int {
+    HMAP_LEGACY = 0,
+    HMAP_0F = 1,
+    HMAP_0F38 = 2,
+    HMAP_0F3A = 3,
+    HMAP_COUNT = 4,
+};
+
 class CPU {
 public:
     explicit CPU(Memory& mem);
+
+    using HandlerFn = bool (*)(CPU&);
 
     Registers r;
 
@@ -101,6 +125,24 @@ public:
     std::function<bool(u64 target)> onCall;              // observe far calls
     std::function<void(u64 addr)> onExecutePage;         // execute tracking
 
+    // Instruction-level mod seam. Consulted before fetch; returning true means
+    // the hook consumed the step (it owns RIP and the instruction count).
+    // Guarded by a plain bool so the unused path costs one branch.
+    std::function<bool(CPU&)> onInstructionHook;
+    bool hasInstructionHooks = false;
+
+    // Handler table, indexed by [HandlerMap][opcode byte]. Public so a mod can
+    // swap an instruction body, a whole map, or the dispatcher itself.
+    HandlerFn handlers_[HMAP_COUNT][256] = {};
+
+    // Installs `fn` at [map][index]. Returns false for an out-of-range map,
+    // index >= 256, or a null handler; the table then stays untouched.
+    bool setHandler(int map, unsigned index, HandlerFn fn);
+    // Restores the built-in handler at [map][index].
+    void resetHandler(int map, unsigned index);
+    // Current entry, or nullptr for an out-of-range lookup.
+    HandlerFn handlerAt(int map, unsigned index) const;
+
     // Flag helpers
     bool cf() const { return (r.rflags & FLAG_CF) != 0; }
     bool pf() const { return (r.rflags & FLAG_PF) != 0; }
@@ -122,6 +164,126 @@ private:
     void traceInsn(u64 rip, const u8* bytes, int len, const std::string& text);
     void push64(u64 v);
     u64  pop64();
+
+    // ---- instruction pipeline -------------------------------------------
+    // step() is fetch -> decode -> execute. fetch() consumes prefixes and the
+    // opcode byte, decode() resolves the handler map/index, execute() calls
+    // the table entry. ctx_ points at step()'s DecodeCtx for the duration.
+    bool fetch();
+    bool decode();
+    bool execute();
+    void initHandlerTables();
+
+    // Operand helpers shared by the handlers. They act on ctx_ so a handler
+    // body is the original switch body with no context plumbing.
+    int opsize() const;
+    void T(std::string t);
+    std::string regS(int idx, int size) const;
+    std::string rmS(const detail::RM& m, int size) const;
+    u64 getR(int idx, int size);
+    void setR(int idx, int size, u64 v);
+    bool read_rm(const detail::RM& m, int size, u64& v);
+    bool write_rm(const detail::RM& m, int size, u64 v);
+    u64 alu(int g, u64 a, u64 b, int size);
+    void jmp_to(u64 target);
+    void pushSized(u64 v, int n);
+    u64 popSized(int n);
+
+    // ---- one-byte map handlers ------------------------------------------
+    bool op_alu_group();
+    bool op_inc_r();
+    bool op_dec_r();
+    bool op_push_rr();
+    bool op_pop_rr();
+    bool op_pushad();
+    bool op_popad();
+    bool op_movsxd();
+    bool op_push_imm();
+    bool op_imul_rm_imm();
+    bool op_push_imm8();
+    bool op_imul_rm_imm8();
+    bool op_jcc_rel8();
+    bool op_grp1();
+    bool op_test_rm_r();
+    bool op_xchg_rm_r();
+    bool op_mov_rm_r();
+    bool op_mov_r_rm();
+    bool op_mov_rm_sreg();
+    bool op_mov_sreg_rm();
+    bool op_lea();
+    bool op_pop_rm();
+    bool op_nop_xchg();
+    bool op_cbw();
+    bool op_cwd();
+    bool op_fwait();
+    bool op_pushfq();
+    bool op_popfq();
+    bool op_sahf();
+    bool op_lahf();
+    bool op_mov_moffs();
+    bool op_movs();
+    bool op_cmps();
+    bool op_test_rax_imm();
+    bool op_stos_lods_scas();
+    bool op_mov_r8_imm8();
+    bool op_mov_r_imm();
+    bool op_grp2_shift();
+    bool op_ret_imm16();
+    bool op_ret();
+    bool op_vex();
+    bool op_mov_rm_imm();
+    bool op_enter();
+    bool op_leave();
+    bool op_retf();
+    bool op_int3();
+    bool op_int();
+    bool op_into();
+    bool op_iret();
+    bool op_legacy_only();
+    bool op_salc();
+    bool op_xlat();
+    bool op_x87();
+    bool op_loop();
+    bool op_in_out();
+    bool op_call_rel32();
+    bool op_jmp_rel32();
+    bool op_jmp_far();
+    bool op_jmp_rel8();
+    bool op_call_far();
+    bool op_int1();
+    bool op_hlt();
+    bool op_cmc();
+    bool op_grp3();
+    bool op_clc();
+    bool op_stc();
+    bool op_cli();
+    bool op_sti();
+    bool op_cld();
+    bool op_std();
+    bool op_grp4();
+    bool op_grp5();
+    bool op_0f();
+    bool op_invalid();
+
+    // ---- escape-map dispatch defaults -----------------------------------
+    // Every slot starts on the map dispatcher; overriding one slot replaces
+    // exactly that instruction. The arm bodies live in cpu_sse.cpp.
+    bool op_0f_dispatch();
+    bool op_0f38_dispatch();
+    bool op_0f3a_dispatch();
+
+    // Handler binding. The table stores plain function pointers, so a member
+    // instruction body is wrapped in a per-body thunk at compile time.
+    template <bool (CPU::*M)()>
+    static bool invokeThunk(CPU& c) { return (c.*M)(); }
+    template <bool (CPU::*M)()>
+    static HandlerFn bind() { return &invokeThunk<M>; }
+
+    HandlerFn defaultHandlers_[HMAP_COUNT][256] = {};
+    detail::DecodeCtx* ctx_ = nullptr;
+    u8 pendingOpcode_ = 0;
+    int pendingMap_ = HMAP_LEGACY;
+    u8 pendingIndex_ = 0;
 
     Memory& mem_;
     std::string lastError_;

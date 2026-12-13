@@ -4,6 +4,7 @@
 #include "clr/metadata.h"
 #include "clr/signature.h"
 #include "common/memory.h"
+#include "mods/mod_host.h"
 
 #include <functional>
 #include <map>
@@ -163,6 +164,12 @@ struct MethodDesc {
     ClrType* owner = nullptr;
     u32 token = 0;
     u32 row = 0;
+    // Provenance of a builtin/fabricated declaration: the MemberRef (or MethodDef)
+    // token the resolver started from, plus its raw row. Keep these so a missing
+    // shim can report the real identity instead of token 0x0.
+    u32 declToken = 0;
+    u32 declTable = 0;
+    u32 declRid = 0;
     std::string name;
     MethodSig sig;
     std::vector<ClrType*> typeArgs;    // owner type arguments (copied from owner)
@@ -261,6 +268,7 @@ struct Frame {
     u64 caughtException = 0;
     bool hasCaught = false;
     u32 lastIp = 0;
+    bool entryHooked = false;     // il_override probe already ran for this frame
 
     // Exception unwinding state.
     enum class Unwind : u8 { None, Search, Finally, Leave, Filter };
@@ -403,6 +411,19 @@ public:
     u64 makeException(const std::string& fullTypeName, const std::string& message);
     std::string exceptionText(u64 obj) const;
     void fault(const std::string& message);
+    // Canonical "no shim for this builtin" fault. Names the declaring type and
+    // method, reports the declaration token (or the call-site token when the
+    // declaration was fabricated), and pins the caller's call-site offset.
+    bool faultUnsupportedBuiltin(MethodDesc* method, const Frame* caller, u32 siteToken,
+                                 u32 siteIp);
+    std::string methodIdentity(const MethodDesc* method) const;
+    // Lua mod boundary. The host accessor returns null until the Lua state is
+    // open, so the IL and BCL hook checks cost one pointer compare when idle.
+    // The value helpers copy across the Lua/guest boundary; neither allocates
+    // unless a string actually crosses.
+    mods::ModHost* modHost();
+    mods::Value toModValue(const Value& v);
+    Value fromModValue(const mods::Value& v);
     void notice(const std::string& text);
     void logShim(const std::string& name, const std::vector<Value>& args,
                  const std::string& resultText, u64 result);

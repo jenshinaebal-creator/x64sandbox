@@ -186,9 +186,11 @@ std::string reg_name(int idx, int size, bool rex);
 bool rm_read(DecodeCtx& c, const RM& m, int size, u64& out);
 bool rm_write(DecodeCtx& c, const RM& m, int size, u64 v);
 
-bool exec_map2(DecodeCtx& c);
-bool exec_map3(DecodeCtx& c);
-bool exec_map4(DecodeCtx& c);
+// Escape-map arms. The opcode byte has already been consumed by CPU::decode()
+// and is passed in as `op`, so a table entry can run a single arm.
+bool exec_map2(DecodeCtx& c, u8 op);
+bool exec_map3(DecodeCtx& c, u8 op);
+bool exec_map4(DecodeCtx& c, u8 op);
 
 // VEX-encoded (AVX/AVX2/FMA) instructions. `opcodeByte` is 0xC4 or 0xC5; the
 // VEX prefix bytes are read by the executor.

@@ -619,6 +619,10 @@ void retBoxedValue(CallContext& c, ClrType* type, u64 payload)
 
 } // namespace
 
+// Registered by bcl_winforms.cpp: headless System.Windows.Forms / System.Drawing.
+void installWinFormsShims(
+    const std::function<void(const std::string&, std::function<bool(CallContext&)>)>& add);
+
 MethodDesc* Runtime::findMethodByName(ClrType* type, const std::string& name, int paramCount,
                                       bool requireStatic)
 {
@@ -3647,6 +3651,8 @@ void Runtime::installShims()
         s32 v = 0; c.rt.readGuest<s32>(argU64(c, 0), v); v += argS32(c, 1);
         c.rt.writeGuest<s32>(argU64(c, 0), v); retI32(c, v); return true;
     });
+
+    installWinFormsShims(add);
 }
 
 } // namespace emu::clr

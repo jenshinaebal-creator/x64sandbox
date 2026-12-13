@@ -343,11 +343,9 @@ static void punpck(u128& r, u128 a, u128 b, int width, bool high)
     }
 }
 
-bool exec_map2(DecodeCtx& c)
+bool exec_map2(DecodeCtx& c, u8 op)
 {
     CPU& cpu = c.cpu;
-    u8 op = 0;
-    if (!c.fetch(op)) { c.faulted = true; c.fault = "truncated 0F opcode"; return true; }
 
     auto T = [&](std::string t) { c.text = std::move(t); };
     auto regS = [&](int idx, int size) { return reg_name(idx, size, c.rexPresent); };
@@ -704,8 +702,6 @@ bool exec_map2(DecodeCtx& c)
     }
     case 0x35: T("sysexit"); break;
     case 0x37: T("getsec"); break;
-    case 0x38: return exec_map3(c);
-    case 0x3A: return exec_map4(c);
     case 0x40: case 0x41: case 0x42: case 0x43:
     case 0x44: case 0x45: case 0x46: case 0x47:
     case 0x48: case 0x49: case 0x4A: case 0x4B:
@@ -1727,11 +1723,9 @@ bool exec_map2(DecodeCtx& c)
     return true;
 }
 
-bool exec_map3(DecodeCtx& c)
+bool exec_map3(DecodeCtx& c, u8 op)
 {
     CPU& cpu = c.cpu;
-    u8 op = 0;
-    if (!c.fetch(op)) { c.faulted = true; c.fault = "truncated 0F38 opcode"; return true; }
     auto T = [&](std::string t) { c.text = std::move(t); };
 
     switch (op) {
@@ -1942,11 +1936,9 @@ bool exec_map3(DecodeCtx& c)
     return true;
 }
 
-bool exec_map4(DecodeCtx& c)
+bool exec_map4(DecodeCtx& c, u8 op)
 {
     CPU& cpu = c.cpu;
-    u8 op = 0;
-    if (!c.fetch(op)) { c.faulted = true; c.fault = "truncated 0F3A opcode"; return true; }
     auto T = [&](std::string t) { c.text = std::move(t); };
 
     switch (op) {
