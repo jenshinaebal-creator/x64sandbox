@@ -1972,7 +1972,11 @@ void Runtime::installShims()
     });
     addType("System.Environment", "get_SystemDirectory", 0, [](CallContext& c) { retUtf8(c, "C:\\Windows\\System32"); return true; });
     addType("System.Environment", "get_ExitCode", 0, [](CallContext& c) { retI32(c, (s32)c.rt.exitCode()); return true; });
-    addType("System.Environment", "set_ExitCode", 1, [](CallContext& c) { c.rt.requestExit((u32)argS32(c, 0)); return true; });
+    addType("System.Environment", "set_ExitCode", 1, [](CallContext& c) {
+        c.rt.setExitCode((u32)argS32(c, 0));
+        retVoid(c);
+        return true;
+    });
     addType("System.Environment", "Exit", 1, [](CallContext& c) { c.rt.requestExit((u32)argS32(c, 0)); return true; });
 
     // ---- Path / File / Directory --------------------------------------
