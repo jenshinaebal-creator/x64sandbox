@@ -299,7 +299,8 @@ std::string render(const ExprPtr& e, int parentPrec)
             s = "(" + e->text + ")" + render(e->a, e->prec);
         break;
     case Expr::TypeAs:
-        s = render(e->a, e->prec) + " as " + e->text;
+        s = e->type == "bool" ? render(e->a, 0) + " is " + e->text
+                              : render(e->a, e->prec) + " as " + e->text;
         break;
     case Expr::Call: {
         const std::string args = renderList(e->args);
@@ -444,6 +445,7 @@ struct Callee {
     bool isCtor = false;
     bool isCctor = false;
     bool isVirtual = false;
+    bool ownerIsInterface = false;
     std::string genericSuffix;
     std::string retText;
     std::vector<std::string> paramTexts;
@@ -537,6 +539,7 @@ struct Engine {
     std::string note;
     bool complete = true;
     bool debug = false;
+    bool flat = false;
     u32 currentSimStart_ = 0;
 
     Engine(Assembly& a, Decompiler& d, const std::vector<u32>& mo,
@@ -1167,6 +1170,7 @@ Callee Engine::resolveCallee(u32 token) const
         const u32 owner = row < methodOwner.size() ? methodOwner[row] : 0;
         if (owner) {
             const TypeDefRow td = md.typeDef(owner);
+            c.ownerIsInterface = (td.flags & TD_INTERFACE) != 0;
             c.ownerShort = owner < typeNames.size() && !typeNames[owner].empty()
                                ? typeNames[owner]
                                : (td.ns.empty() ? mangleIdent(td.name)
@@ -1708,10 +1712,33 @@ bool Engine::simulateBlock(size_t index)
         ExprPtr e = mk(Expr::Bin);
         e->text = op;
         e->prec = prec;
+        const bool bitwiseOp = std::strcmp(op, "&") == 0 || std::strcmp(op, "|") == 0 ||
+                               std::strcmp(op, "^") == 0;
+        auto asBoolConst = [](const ExprPtr& e) {
+            if (!e || e->kind != Expr::Const) return false;
+            return e->text == "0" || e->text == "1";
+        };
+        if (bitwiseOp && x->type == "bool" && asBoolConst(y)) {
+            ExprPtr b = mk(Expr::Const);
+            b->text = y->text == "1" ? "true" : "false";
+            b->type = "bool";
+            b->elem = Elem::Bool;
+            b->pure = true;
+            y = b;
+        } else if (bitwiseOp && y->type == "bool" && asBoolConst(x)) {
+            ExprPtr b = mk(Expr::Const);
+            b->text = x->text == "1" ? "true" : "false";
+            b->type = "bool";
+            b->elem = Elem::Bool;
+            b->pure = true;
+            x = b;
+        }
+        const bool boolOperands = x->type == "bool" && y->type == "bool";
         e->a = std::move(x);
         e->b = std::move(y);
-        e->type = numType(e->a, e->b);
-        e->elem = Elem::I4;
+        // `and`/`or`/`xor` on booleans stay boolean in C#.
+        e->type = boolOperands && bitwiseOp ? "bool" : numType(e->a, e->b);
+        e->elem = boolOperands && bitwiseOp ? Elem::Bool : Elem::I4;
         return e;
     };
     auto mkUn = [&](const char* op, ExprPtr x) -> ExprPtr {
@@ -1768,6 +1795,48 @@ bool Engine::simulateBlock(size_t index)
         e->elem = Elem::Bool;
         e->pure = true;
         return e;
+    };
+    // Convert a value to the spelling its destination needs. IL stores bool as
+    // int32 and constants as their narrowest form; C# does not.
+    auto coerceTo = [&](ExprPtr v, Elem elem, const std::string& typeText) -> ExprPtr {
+        if (!v) return v;
+        if (elem == Elem::Bool) {
+            if (v->type == "bool") return v;
+            if (v->kind == Expr::Const) return coerceBool(v, Elem::Bool);
+            ExprPtr n = mk(Expr::Bin);
+            n->text = "!=";
+            n->prec = PREC_EQ;
+            n->a = v;
+            ExprPtr zero = mk(Expr::Const);
+            zero->text = "0";
+            zero->type = v->type.empty() ? std::string("int") : v->type;
+            zero->pure = true;
+            n->b = zero;
+            n->type = "bool";
+            n->elem = Elem::Bool;
+            return n;
+        }
+        if (elem == Elem::Char && v->type != "char") {
+            ExprPtr c = mk(Expr::Cast);
+            c->text = "char";
+            c->type = "char";
+            c->elem = Elem::Char;
+            c->prec = PREC_UNARY;
+            c->uncheckedCast = v->kind == Expr::Const;
+            c->a = v;
+            return c;
+        }
+        if (elem == Elem::ValueType && v->kind == Expr::Const) {
+            ExprPtr c = mk(Expr::Cast);
+            c->text = typeText;
+            c->type = typeText;
+            c->elem = Elem::ValueType;
+            c->prec = PREC_UNARY;
+            c->uncheckedCast = true;
+            c->a = v;
+            return c;
+        }
+        return v;
     };
     auto setCond = [&](const ExprPtr& value, bool takenWhenTrue) {
         if (!value) return;
@@ -1844,6 +1913,8 @@ bool Engine::simulateBlock(size_t index)
                     break;
                 }
             }
+            // An enum operand needs the cast too; a class operand does not.
+            if (!peer && b->elem == Elem::ValueType) peer = true;
             if (!peer) return;
             ExprPtr cast = mk(Expr::Cast);
             cast->text = b->type;
@@ -1875,6 +1946,22 @@ bool Engine::simulateBlock(size_t index)
                 n->type = "bool";
                 n->elem = Elem::Bool;
                 return n;
+            }
+        }
+        if ((x->kind == Expr::Null || y->kind == Expr::Null) &&
+            (std::strcmp(op, "==") == 0 || std::strcmp(op, "!=") == 0 ||
+             std::strcmp(op, ">") == 0 || std::strcmp(op, "<") == 0)) {
+            const ExprPtr& other = x->kind == Expr::Null ? y : x;
+            if (other && other->kind == Expr::TypeAs) {
+                // `isinst` + null comparison is exactly `is` / `is not`.
+                bool positive = std::strcmp(op, "!=") == 0 || std::strcmp(op, ">") == 0;
+                ExprPtr test = mk(Expr::TypeAs);
+                test->a = other->a;
+                test->text = other->text;
+                test->type = "bool";
+                test->elem = Elem::Bool;
+                test->prec = PREC_REL;
+                return positive ? test : invert(test);
             }
         }
         if ((x->kind == Expr::Null || y->kind == Expr::Null) &&
@@ -1914,6 +2001,17 @@ bool Engine::simulateBlock(size_t index)
         // double as uint would change the value.
         if (v->elem == Elem::R4 || v->elem == Elem::R8) return v;
         if (!v->type.empty() && v->type.back() == '*') return v;
+        // `isinst` yields a reference even when the target is a value type: the
+        // comparison is a null test, never a numeric widening.
+        if (v->kind == Expr::TypeAs) return v;
+        // Only numbers are reinterpreted; a reference compared unsigned is a
+        // null test, not a widening.
+        const bool numeric = v->type == "int" || v->type == "uint" || v->type == "long" ||
+                             v->type == "ulong" || v->type == "short" || v->type == "ushort" ||
+                             v->type == "byte" || v->type == "sbyte" || v->type == "char" ||
+                             v->type == "nint" || v->type == "nuint" ||
+                             v->type == "float" || v->type == "double";
+        if (!numeric) return v;
         const char* t = "uint";
         Elem el = Elem::U4;
         if (v->type == "long" || v->type == "ulong") { t = "ulong"; el = Elem::U8; }
@@ -2211,21 +2309,14 @@ bool Engine::simulateBlock(size_t index)
         }
         for (size_t i = 0; i < args.size() && i < c.sig.params.size(); i++) {
             const SigType& p = c.sig.params[i];
-            if (!args[i] || args[i]->kind != Expr::Const) continue;
-            const bool charParam = p.elem == Elem::Char;
-            const bool valueTypeParam =
-                (p.elem == Elem::ValueType || p.elem == Elem::Class) &&
-                table_of_token(p.token) == Table::TypeDef;
-            if (!charParam && !valueTypeParam) continue;
-            const std::string text = charParam ? std::string("char") : typeName(p);
-            ExprPtr cast = mk(Expr::Cast);
-            cast->text = text;
-            cast->type = text;
-            cast->elem = p.elem;
-            cast->prec = PREC_UNARY;
-            cast->uncheckedCast = true;
-            cast->a = args[i];
-            args[i] = cast;
+            if (!args[i]) continue;
+            // A value-type parameter cannot take an int literal in C#, whatever
+            // assembly declares it (enums are the only value types stored as int).
+            const bool valueTypeParam = p.elem == Elem::ValueType;
+            if (p.elem != Elem::Bool && p.elem != Elem::Char && !valueTypeParam) continue;
+            if (valueTypeParam && args[i]->kind != Expr::Const) continue;
+            const std::string text = i < c.paramTexts.size() ? c.paramTexts[i] : typeName(p);
+            args[i] = coerceTo(args[i], p.elem, text);
         }
         // A byref parameter is spelled `ref`/`out` at the call site in C#.
         for (size_t i = 0; i < args.size() && i < c.sig.params.size(); i++) {
@@ -2500,6 +2591,15 @@ bool Engine::simulateBlock(size_t index)
         e->args = args;
         if (recv) {
             e->a = recv;
+            if (c.ownerIsInterface && !c.ownerShort.empty() &&
+                recv->type != c.ownerShort) {
+                // An interface slot is called through the interface in C#.
+                e->suffix = c.ownerShort;
+                e->text = csharpName(c.name) + c.genericSuffix;
+                if (!returnsValue) valueStmt(e);
+                else push(e);
+                return true;
+            }
             const size_t lastDot = c.name.rfind('.');
             if (lastDot != std::string::npos) {
                 // A dotted name is an explicit interface implementation.
@@ -2871,7 +2971,7 @@ bool Engine::simulateBlock(size_t index)
             if (sig.ret.elem != Elem::Void) {
                 ExprPtr v = pop();
                 if (!v) return fail("stack underflow in ret");
-                v = coerceBool(std::move(v), sig.ret.elem);
+                v = coerceTo(std::move(v), sig.ret.elem, typeName(sig.ret));
                 if (v && v->type == "bool" && sig.ret.elem != Elem::Bool &&
                     sig.ret.elem != Elem::Object && sig.ret.elem != Elem::Class &&
                     sig.ret.elem != Elem::ValueType) {
@@ -3194,7 +3294,7 @@ bool Engine::simulateBlock(size_t index)
             ExprPtr val = pop();
             ExprPtr obj = pop();
             if (!val || !obj) return fail("stack underflow in stfld");
-            val = coerceBool(std::move(val), f.type.elem);
+            val = coerceTo(std::move(val), f.type.elem, typeName(f.type));
             ExprPtr target = mk(Expr::Field);
             target->a = obj;
             target->text = csharpName(f.name);
@@ -3215,7 +3315,7 @@ bool Engine::simulateBlock(size_t index)
             std::string name = csharpName(f.name);
             if (!f.ownerShort.empty() && f.ownerShort != ownerShortQualified)
                 name = f.ownerShort + "." + name;
-            val = coerceBool(std::move(val), f.type.elem);
+            val = coerceTo(std::move(val), f.type.elem, typeName(f.type));
             addStmt(name + " = " + render(val, PREC_ASSIGN) + ";", std::string());
             break;
         }
@@ -3652,13 +3752,19 @@ std::string Engine::signatureLine() const
                                                md.readColumn(Table::GenericParamConstraint, cr, 1));
                 if (!ref.valid) continue;
                 SigType st;
+                const std::string ctext = typeFromToken(ref.token, st)
+                                              ? typeName(st)
+                                              : md.typeFullNameFromToken(ref.token);
+                if (ctext == "System.Object" || ctext == "System.ValueType" ||
+                    ctext == "System.Enum" || ctext == "object")
+                    continue;
                 if (!cons.empty()) cons += ", ";
-                cons += typeFromToken(ref.token, st) ? typeName(st)
-                                                     : md.typeFullNameFromToken(ref.token);
+                cons += ctext;
             }
-            if ((gp.flags & 0x0020) != 0) cons = "struct";
-            else if ((gp.flags & 0x0010) != 0) cons = cons.empty() ? "class" : cons + ", class";
+            if ((gp.flags & 0x0010) != 0) cons = "struct";
             else if ((gp.flags & 0x0008) != 0)
+                cons = cons.empty() ? "class" : "class, " + cons;
+            else if ((gp.flags & 0x0020) != 0)
                 cons = cons.empty() ? "new()" : cons + ", new()";
             if (!cons.empty()) whereClauses += " where " + name + " : " + cons;
         }
@@ -4160,7 +4266,7 @@ void Engine::emitRange(u32 lo, u32 hi, int indent)
             continue;
         }
         const auto lit = loops.find(pos);
-        if (lit != loops.end() && lit->second.end <= hi && !activeLoops.count(pos)) {
+        if (!flat && lit != loops.end() && lit->second.end <= hi && !activeLoops.count(pos)) {
             emitLoop(lit->second, indent);
             pos = lit->second.end;
             continue;
@@ -4237,6 +4343,12 @@ void Engine::emitRange(u32 lo, u32 hi, int indent)
         }
         case TailKind::Cond: {
             const u32 target = b->tail.target;
+            if (flat) {
+                line(indent, "if (" + b->condTaken + ")");
+                emitGoto(indent + 1, target);
+                pos = b->end;
+                break;
+            }
             const LoopInfo* lp = currentLoop();
             if (target == b->end) {
                 pos = b->end;
@@ -4357,7 +4469,7 @@ void Engine::emitRange(u32 lo, u32 hi, int indent)
             u32 join = 0;
             u32 defStart = 0;
             std::vector<u32> bounds;
-            const bool structured = switchJoin(*b, hi, join, defStart, bounds);
+            const bool structured = !flat && switchJoin(*b, hi, join, defStart, bounds);
             emitSwitch(*b, join, defStart, bounds, structured, indent);
             if (!structured) {
                 // A jump table is exactly the IL table: each case is an explicit
@@ -4431,6 +4543,31 @@ std::string Engine::emitBody()
             if (it != labelIndent.end() && it->second > site.second) badLabels = true;
         }
     }
+    if (badLabels && !flat && std::getenv("X64SBX_DECOMPILE_NOGUARD") == nullptr) {
+        // A branch into a nested block cannot be written as nested statements.
+        // Re-emit the method as flat blocks plus explicit gotos: the IL order is
+        // kept exactly and every label sits at one level.
+        flat = true;
+        lines.clear();
+        usedLabels.clear();
+        gotoSites.clear();
+        labelCounts.clear();
+        regionJoins.clear();
+        loopStack.clear();
+        breakTargets.clear();
+        activeLoops.clear();
+        activeTries.clear();
+        ehEnds.clear();
+        emitRange(0, body.ilSize, 1);
+        badLabels = false;
+        for (const Line& l : lines) {
+            if (!l.label.empty() && usedLabels.count(l.label)) labelCounts[l.label]++;
+        }
+        for (const std::string& label : usedLabels) {
+            if (labelCounts[label] != 1) badLabels = true;
+        }
+        flat = false;
+    }
     if (badLabels && std::getenv("X64SBX_DECOMPILE_NOGUARD") == nullptr) {
         std::string bad;
         for (const std::string& label : usedLabels) {
@@ -4451,7 +4588,7 @@ std::string Engine::emitBody()
                 }
             }
         }
-        markFailure("branch target " + bad);
+        markFailure(bad.rfind("branch target", 0) == 0 ? bad : "branch target " + bad);
         lines.clear();
         ilRegionFallback(0, body.ilSize, 1, "branch structure");
     }
@@ -4862,13 +4999,21 @@ std::string Decompiler::compilationUnit()
                     md.decode(Coded::TypeDefOrRef, md.readColumn(Table::GenericParamConstraint, cr, 1));
                 if (!ref.valid) continue;
                 SigType st;
+                const std::string ctext = ten.typeFromToken(ref.token, st)
+                                              ? ten.typeName(st)
+                                              : md.typeFullNameFromToken(ref.token);
+                if (ctext == "System.Object" || ctext == "System.ValueType" ||
+                    ctext == "System.Enum" || ctext == "object")
+                    continue;
                 if (!cons.empty()) cons += ", ";
-                cons += ten.typeFromToken(ref.token, st) ? ten.typeName(st)
-                                                         : md.typeFullNameFromToken(ref.token);
+                cons += ctext;
             }
-            if ((gp.flags & 0x0020) != 0) cons = "struct";      // valuetype: implies new()
-            else if ((gp.flags & 0x0010) != 0) cons = cons.empty() ? "class" : cons + ", class";
+            // class/struct are exclusive and must come first; `new()` last.
+            // Object/ValueType/Enum rows only restate the flag.
+            if ((gp.flags & 0x0010) != 0) cons = "struct";
             else if ((gp.flags & 0x0008) != 0)
+                cons = cons.empty() ? "class" : "class, " + cons;
+            else if ((gp.flags & 0x0020) != 0)
                 cons = cons.empty() ? "new()" : cons + ", new()";
             if (!cons.empty()) constraints += " where " + name + " : " + cons;
         }
