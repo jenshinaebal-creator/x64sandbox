@@ -151,6 +151,13 @@ bool Machine::load(const std::string& path, std::string& err)
     tlsIndexAssigned_ = false;
 
     if (!PeLoader::parseFile(path, image_, err)) return false;
+    managed_ = image_.hasClr;
+    managedInfo_.clear();
+    if (managed_) {
+        managedInfo_ = "entry token " + hex(image_.clrEntryToken) +
+                       ", metadata " + hex(image_.metadataRva) +
+                       ", " + (image_.clrVersion.empty() ? "unknown runtime" : image_.clrVersion);
+    }
     is64_ = image_.is64;
     cpu_.setMode64(is64_);
     moduleBaseNext_ = is64_ ? 0x00007FFB00000000ull : 0x0000000070000000ull;
@@ -1071,9 +1078,25 @@ void Machine::setupMainStackAndEntry()
         return h;
     }());
 
-    tlsQueue_ = image_.tlsCallbacks;
+    tlsQueue_ = managed_ ? std::vector<u64>{} : image_.tlsCallbacks;
     tlsIndex_ = 0;
     const u64 stackTop = stackTop_ - ENTRY_STACK_HEADROOM;
+    if (managed_) {
+        // Managed IL cannot be executed by the native interpreter. Park on the
+        // process sentinel so a Run ends cleanly with a distinct status instead
+        // of fetching the PE header at RVA 0.
+        t.regs.gpr[RSP] = stackTop;
+        if (is64_) mem_.write<u64>(t.regs.gpr[RSP], processSentinel_);
+        else mem_.write<u32>(t.regs.gpr[RSP], (u32)processSentinel_);
+        t.regs.rip = processSentinel_;
+        t.regs.gpr[RAX] = 0xC0000001u; // STATUS_UNSUCCESSFUL
+        t.regs.gsbase = is64_ ? teb : 0;
+        threads_.push_back(t);
+        activeThread_ = 0;
+        cpu_.reset(t.regs.rip, t.regs.gpr[RSP], is64_ ? 0 : teb);
+        cpu_.r = t.regs;
+        return;
+    }
     if (!tlsQueue_.empty()) {
         t.regs.rip = tlsQueue_[0];
         if (is64_) {

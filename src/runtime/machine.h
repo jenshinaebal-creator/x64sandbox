@@ -103,6 +103,8 @@ public:
     CPU& cpu() { return cpu_; }
     Environment& env() { return env_; }
     const PeImage& image() const { return image_; }
+    bool managed() const { return managed_; }
+    const std::string& managedInfo() const { return managedInfo_; }
     const HostProfile& profile() const { return profile_; }
 
     MachineSnapshot snapshot() const;
@@ -290,6 +292,8 @@ private:
     u64 arenaEnd_ = 0;
     u64 tebArenaNext_ = 0;
     bool tlsIndexAssigned_ = false;
+    bool managed_ = false;
+    std::string managedInfo_;
     u64 guestMemoryLimit_ = 2ull * 1024 * 1024 * 1024;
     std::set<std::string> loadingModules_;
     u64 stackTop_ = 0;

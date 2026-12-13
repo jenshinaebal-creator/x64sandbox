@@ -106,6 +106,7 @@ constexpr u32 DIR_EXPORT = 0;
 constexpr u32 DIR_IMPORT = 1;
 constexpr u32 DIR_BASERELOC = 5;
 constexpr u32 DIR_TLS = 9;
+constexpr u32 DIR_CLR = 14;
 constexpr u32 DIR_DELAY_IMPORT = 13;
 
 } // namespace
@@ -397,6 +398,36 @@ bool PeLoader::parseBuffer(std::vector<u8> data, const std::string& name,
                         ex.rva = frva;
                         out.exports.push_back(std::move(ex));
                     }
+                }
+            }
+        }
+    }
+
+    // CLR (managed .NET) header: entry token and metadata root version.
+    if (numDirs > DIR_CLR && dirs[DIR_CLR].virtualAddress && dirs[DIR_CLR].size >= 0x48) {
+        u32 off = 0;
+        if (out.rvaToOffset(dirs[DIR_CLR].virtualAddress, off) &&
+            (size_t)off + 0x48 <= d.size()) {
+            u32 mdRva = 0, mdSize = 0, flags = 0, entry = 0;
+            std::memcpy(&mdRva, d.data() + off + 0x08, 4);
+            std::memcpy(&mdSize, d.data() + off + 0x0C, 4);
+            std::memcpy(&flags, d.data() + off + 0x10, 4);
+            std::memcpy(&entry, d.data() + off + 0x14, 4);
+            out.hasClr = true;
+            out.metadataRva = mdRva;
+            out.metadataSize = mdSize;
+            out.clrFlags = flags;
+            out.clrEntryToken = entry;
+            u32 moff = 0;
+            if (mdRva && out.rvaToOffset(mdRva, moff) &&
+                (size_t)moff + 16 <= d.size() &&
+                std::memcmp(d.data() + moff, "BSJB", 4) == 0) {
+                u32 verLen = 0;
+                std::memcpy(&verLen, d.data() + moff + 12, 4);
+                if (verLen && verLen < 256 && (size_t)moff + 16 + verLen <= d.size()) {
+                    out.clrVersion.assign((const char*)d.data() + moff + 16, verLen);
+                    while (!out.clrVersion.empty() && out.clrVersion.back() == '\0')
+                        out.clrVersion.pop_back();
                 }
             }
         }

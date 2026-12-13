@@ -58,6 +58,12 @@ struct PeImage {
     std::vector<PeExport> exports;
     std::vector<u64> tlsCallbacks;
     u32 tlsDirectoryRva = 0;
+    bool hasClr = false;
+    u32 clrFlags = 0;
+    u32 clrEntryToken = 0;
+    u32 metadataRva = 0;
+    u32 metadataSize = 0;
+    std::string clrVersion;
     u64 tlsRawStart = 0;
     u64 tlsRawEnd = 0;
     u64 tlsIndexVa = 0;

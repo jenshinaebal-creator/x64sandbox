@@ -300,6 +300,10 @@ samples32/        x86 test programs built with mingw-w64
   float/double arithmetic, FMA, broadcasts and 128-bit lane insert/extract.
   No gather/scatter, no AVX-512, no AES-NI/VAES, no x87 transcendental edge
   cases.
+- Managed .NET assemblies are detected from the CLR header and loaded for
+  inspection (hashes, metadata, strings, modules). The native interpreter does
+  not execute IL; a Run ends with `STATUS_UNSUCCESSFUL` instead of fetching the
+  PE header.
 - No TLS stack. `ws2_32` ordinal imports are mapped to their real handlers and
   `recv` can replay a captured payload, but a sample that performs its own TLS
   handshake will fail at the handshake unless the capture is a matching server

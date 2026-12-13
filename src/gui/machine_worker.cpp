@@ -70,6 +70,11 @@ void EmulatorWorker::loadFile(const QString& path)
                  .arg(machine_->image().sizeOfImage, 0, 16)
                  .arg(machine_->image().imports.size())
                  .arg(machine_->image().tlsCallbacks.size()));
+    if (machine_->managed()) {
+        log("warn", QString("managed .NET image: %1 — no CLR runtime; loaded for "
+                            "inspection, native entry will not execute")
+                        .arg(QString::fromStdString(machine_->managedInfo())));
+    }
     installBreakpointCheck();
     emit sampleLoaded(path, machine_->imageBase(), machine_->entryPoint(),
                       machine_->image().sizeOfImage);
@@ -759,6 +764,14 @@ QJsonObject EmulatorWorker::dumpAllDataJson(bool includeMemory) const
     sample["file_base64"] = QString::fromLatin1(
         QByteArray((const char*)image.data.data(), (int)image.data.size()).toBase64());
     sample["command_line_source"] = "host loader";
+    sample["managed"] = machine_->managed();
+    if (machine_->managed()) {
+        sample["clr_entry_token"] = mcpHex(image.clrEntryToken);
+        sample["clr_flags"] = mcpHex(image.clrFlags);
+        sample["metadata_rva"] = mcpHex(image.metadataRva);
+        sample["metadata_size"] = (double)image.metadataSize;
+        sample["clr_version"] = QString::fromStdString(image.clrVersion);
+    }
     root["sample"] = sample;
 
     QJsonObject machine;
@@ -1083,6 +1096,9 @@ QJsonObject EmulatorWorker::machineStateJson() const
     o["entry_point"] = mcpHex(machine_->entryPoint());
     o["peb"] = mcpHex(machine_->peb());
     o["pid"] = (int)s.processId;
+    o["managed"] = machine_->managed();
+    if (machine_->managed())
+        o["managed_info"] = QString::fromStdString(machine_->managedInfo());
     o["active_thread"] = (int)s.activeThreadId;
     o["instructions"] = (double)s.instructions;
     o["tick_ms"] = (double)s.tickMs;

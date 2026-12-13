@@ -51,6 +51,10 @@ static int runHeadless(const QString& path, const QString& netResponse = {})
                 (unsigned long long)machine.imageBase(),
                 (unsigned long long)machine.entryPoint(),
                 (unsigned long long)machine.peb());
+    if (machine.managed()) {
+        std::printf("managed .NET image: %s — native execution unavailable\n",
+                    machine.managedInfo().c_str());
+    }
     for (int i = 0; i < 800 && !machine.faulted() && !machine.finished(); i++)
         machine.runSlice(500000);
     drainNotices();
