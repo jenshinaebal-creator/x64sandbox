@@ -1,4 +1,6 @@
 #include "runtime/machine.h"
+
+#include "clr/runtime.h"
 #include "runtime/anti_vm.h"
 
 #include <algorithm>
@@ -200,6 +202,13 @@ bool Machine::load(const std::string& path, std::string& err)
         return false;
     }
     setupMainStackAndEntry();
+    if (managed_) {
+        clr_ = std::make_unique<clr::Runtime>(*this, image_);
+        std::string clrErr;
+        if (!clr_->init(clrErr)) notice("clr: init failed: " + clrErr);
+        managedInfo_ = clr_->managedInfo();
+        for (const std::string& n : clr_->takeNotices()) notice(n);
+    }
     loaded_ = true;
     autoArmNetworkResponse();
     return true;
@@ -1508,6 +1517,28 @@ void Machine::annotateFault()
 void Machine::runSlice(int budget)
 {
     if (!loaded_ || faulted_ || finished_ || stopRequested_) return;
+    if (clr_) {
+        if (clr_->finished()) {
+            finished_ = true;
+            exitCode_ = clr_->exitCode();
+            return;
+        }
+        if (clr_->faulted()) {
+            faulted_ = true;
+            error_ = clr_->faultText();
+            return;
+        }
+        clr_->run((u64)std::max(budget, 0));
+        for (const std::string& n : clr_->takeNotices()) notice(n);
+        if (clr_->finished()) {
+            finished_ = true;
+            exitCode_ = clr_->exitCode();
+        } else if (clr_->faulted()) {
+            faulted_ = true;
+            error_ = clr_->faultText();
+        }
+        return;
+    }
     updateKuser();
     for (int i = 0; i < budget; i++) {
         GuestThread* t = activeThread();
@@ -1873,6 +1904,44 @@ void Machine::tlsSet(size_t slot, u64 v)
     if (!tebVa || slot >= 64) return;
     if (is64_) mem_.write(tebVa + 0x1480 + slot * 8, v);
     else mem_.write<u32>(tebVa + 0xE10 + slot * 4, (u32)v);
+}
+
+bool Machine::invokeApi(const std::string& module, const std::string& name, u64* argv,
+                        int argc, u64& result)
+{
+    const std::string mod = canonicalModule(module);
+    const ApiDef* def = registry_.find(mod, name);
+    u64 raw[16] = {};
+    for (int i = 0; i < argc && i < 16; i++) raw[i] = argv[i];
+    bool unimplemented = false;
+    if (def && def->handler) {
+        result = def->handler(*this, raw);
+    } else {
+        unimplemented = true;
+        result = 0;
+        env_.setLastError(127);
+    }
+    std::string argsText = def ? format_api_args(*this, *def, raw)
+                               : format_unknown_args(*this, raw, std::min(argc, 8));
+    std::string resultText;
+    if (def && def->returnsNtStatus) resultText = hex((u32)result) + " " + ntstatus_name((u32)result);
+    else if (def && def->returnsBool) resultText = result ? "TRUE" : "FALSE";
+    else resultText = hex(result) + " (" + std::to_string((s64)result) + ")";
+    logApi(def ? def->module : mod, def ? def->name : name, argsText, resultText, result,
+           unimplemented, raw, (size_t)std::min(argc, 16));
+    return !unimplemented;
+}
+
+std::string Machine::managedStateJson() const
+{
+    if (!clr_) return "{}";
+    return clr_->stateJson();
+}
+
+std::string Machine::managedReportText() const
+{
+    if (!clr_) return {};
+    return clr_->reportText(true);
 }
 
 void Machine::logApi(const std::string& module, const std::string& name,

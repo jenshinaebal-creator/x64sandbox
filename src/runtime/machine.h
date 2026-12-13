@@ -16,6 +16,8 @@
 
 namespace emu {
 
+namespace clr { class Runtime; }
+
 struct GuestThread {
     u32 id = 0;
     u64 handle = 0;
@@ -105,6 +107,14 @@ public:
     const PeImage& image() const { return image_; }
     bool managed() const { return managed_; }
     const std::string& managedInfo() const { return managedInfo_; }
+    clr::Runtime* managedRuntime() const { return clr_.get(); }
+    bool managedStopRequested() const { return stopRequested_; }
+    std::string managedStateJson() const;
+    std::string managedReportText() const;
+    // Invokes a registered Win32 API handler from managed P/Invoke and logs it
+    // exactly like the native stub path. Returns false when unimplemented.
+    bool invokeApi(const std::string& module, const std::string& name, u64* argv,
+                   int argc, u64& result);
     const HostProfile& profile() const { return profile_; }
 
     MachineSnapshot snapshot() const;
@@ -294,6 +304,7 @@ private:
     bool tlsIndexAssigned_ = false;
     bool managed_ = false;
     std::string managedInfo_;
+    std::unique_ptr<clr::Runtime> clr_;
     u64 guestMemoryLimit_ = 2ull * 1024 * 1024 * 1024;
     std::set<std::string> loadingModules_;
     u64 stackTop_ = 0;

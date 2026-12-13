@@ -23,4 +23,12 @@ samples32/*.exe
 
 # In-source test build leftovers
 cpu_tests
-cpu_tests_autogen/
+mdreport
+clr_tests
+libclr_*.a
+*_autogen/
+
+# .NET oracle build products
+tools/mdinspect/bin/
+tools/mdinspect/obj/
+build/managed-fixtures/

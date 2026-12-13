@@ -1101,6 +1101,11 @@ void register_network_anon(ApiRegistry& r)
         {{"hRequest", ArgKind::Handle}, {"pwszHeaders", ArgKind::WideString},
          {"dwHeadersLength", ArgKind::Decimal}, {"dwModifiers", ArgKind::Hex}},
         [](Machine&, const u64*) -> u64 { return 1; }, true);
+    add("winhttp.dll", "WinHttpSetTimeouts",
+        {{"hInternet", ArgKind::Handle}, {"nResolveTimeout", ArgKind::Decimal},
+         {"nConnectTimeout", ArgKind::Decimal}, {"nSendTimeout", ArgKind::Decimal},
+         {"nReceiveTimeout", ArgKind::Decimal}},
+        [](Machine&, const u64*) -> u64 { return 1; }, true);
     add("winhttp.dll", "WinHttpQueryDataAvailable",
         {{"hRequest", ArgKind::Handle}, {"lpdwNumberOfBytesAvailable", ArgKind::Pointer}},
         [](Machine& m, const u64* a) -> u64 {

@@ -71,8 +71,7 @@ void EmulatorWorker::loadFile(const QString& path)
                  .arg(machine_->image().imports.size())
                  .arg(machine_->image().tlsCallbacks.size()));
     if (machine_->managed()) {
-        log("warn", QString("managed .NET image: %1 — no CLR runtime; loaded for "
-                            "inspection, native entry will not execute")
+        log("info", QString("managed CLR image: %1")
                         .arg(QString::fromStdString(machine_->managedInfo())));
     }
     installBreakpointCheck();
@@ -773,6 +772,14 @@ QJsonObject EmulatorWorker::dumpAllDataJson(bool includeMemory) const
         sample["clr_version"] = QString::fromStdString(image.clrVersion);
     }
     root["sample"] = sample;
+    if (machine_->managedRuntime()) {
+        QJsonParseError perr{};
+        QJsonDocument doc = QJsonDocument::fromJson(
+            QByteArray::fromStdString(machine_->managedStateJson()), &perr);
+        root["managed"] = perr.error == QJsonParseError::NoError ? doc.object()
+                                                                 : QJsonObject{};
+        root["managed_report"] = QString::fromStdString(machine_->managedReportText());
+    }
 
     QJsonObject machine;
     machine["running"] = running_;
@@ -1097,8 +1104,14 @@ QJsonObject EmulatorWorker::machineStateJson() const
     o["peb"] = mcpHex(machine_->peb());
     o["pid"] = (int)s.processId;
     o["managed"] = machine_->managed();
-    if (machine_->managed())
+    if (machine_->managed()) {
         o["managed_info"] = QString::fromStdString(machine_->managedInfo());
+        QJsonParseError perr{};
+        QJsonDocument doc = QJsonDocument::fromJson(
+            QByteArray::fromStdString(machine_->managedStateJson()), &perr);
+        o["managed_state"] = perr.error == QJsonParseError::NoError ? doc.object()
+                                                                   : QJsonObject{};
+    }
     o["active_thread"] = (int)s.activeThreadId;
     o["instructions"] = (double)s.instructions;
     o["tick_ms"] = (double)s.tickMs;

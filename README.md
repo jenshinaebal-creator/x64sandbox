@@ -285,12 +285,16 @@ with the datablock offsets, or use the JSON to rebuild a sparse image.
 src/common/       types, sparse paged memory, dump writer
 src/cpu/          decoder/interpreter, SSE/AVX map, flags, x87 subset
 src/pe/           PE32/PE32+ parser, mapper, imports/exports/relocations/TLS
+src/clr/          CLR metadata, type system, IL interpreter, heap, BCL shims,
+                  P/Invoke marshalling, managed assembly loader
 src/runtime/      virtual environment, API registry/handlers, anti-VM,
                   machine (PEB/TEB, threads, time, stubs, syscalls)
 src/mcp/          MCP JSON-RPC protocol + Streamable HTTP daemon
 src/gui/          Qt6 Widgets UI, worker thread, console and analysis tabs
+docs/             managed-surface.md (target inventory + runtime contract)
 samples/          x64 test programs built with mingw-w64
 samples32/        x86 test programs built with mingw-w64
+samples_managed/  C# fixtures compiled with the installed .NET SDK
 ```
 
 ## Known limits
@@ -300,10 +304,12 @@ samples32/        x86 test programs built with mingw-w64
   float/double arithmetic, FMA, broadcasts and 128-bit lane insert/extract.
   No gather/scatter, no AVX-512, no AES-NI/VAES, no x87 transcendental edge
   cases.
-- Managed .NET assemblies are detected from the CLR header and loaded for
-  inspection (hashes, metadata, strings, modules). The native interpreter does
-  not execute IL; a Run ends with `STATUS_UNSUCCESSFUL` instead of fetching the
-  PE header.
+- Managed .NET assemblies execute in-process through a CLR subset: metadata,
+  type system, managed heap, IL interpreter, BCL shims and P/Invoke. A Run
+  executes the managed entry token and exits with the managed result. The
+  supported surface, inventory and diagnostics contract live in
+  `docs/managed-surface.md`. Unsupported IL/BCL members fault with their token
+  and name instead of returning zero.
 - No TLS stack. `ws2_32` ordinal imports are mapped to their real handlers and
   `recv` can replay a captured payload, but a sample that performs its own TLS
   handshake will fail at the handshake unless the capture is a matching server

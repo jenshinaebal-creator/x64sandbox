@@ -3,6 +3,7 @@
 #include "gui/machine_worker.h"
 #include "mcp/mcp_server.h"
 #include "runtime/machine.h"
+#include "clr/runtime.h"
 
 #include <QApplication>
 #include <QCursor>
@@ -22,7 +23,8 @@
 
 #include <unistd.h>
 
-static int runHeadless(const QString& path, const QString& netResponse = {})
+static int runHeadless(const QString& path, const QString& netResponse = {},
+                       int reportMode = 0)
 {
     emu::Machine machine;
     std::string err;
@@ -44,20 +46,32 @@ static int runHeadless(const QString& path, const QString& netResponse = {})
     }
     auto drainNotices = [&machine] {
         for (const std::string& n : machine.takeNotices())
-            std::printf("net      %s\n", n.c_str());
+            std::printf("event    %s\n", n.c_str());
     };
     drainNotices();
+    if (reportMode == 1) {
+        std::printf("%s", machine.managedReportText().c_str());
+        return 0;
+    }
+    if (reportMode == 2) {
+        std::printf("%s\n", machine.managedStateJson().c_str());
+        return 0;
+    }
     std::printf("image base 0x%llx entry 0x%llx peb 0x%llx\n",
                 (unsigned long long)machine.imageBase(),
                 (unsigned long long)machine.entryPoint(),
                 (unsigned long long)machine.peb());
     if (machine.managed()) {
-        std::printf("managed .NET image: %s — native execution unavailable\n",
-                    machine.managedInfo().c_str());
+        std::printf("managed %s\n", machine.managedInfo().c_str());
     }
     for (int i = 0; i < 800 && !machine.faulted() && !machine.finished(); i++)
         machine.runSlice(500000);
     drainNotices();
+    if (machine.managedRuntime()) {
+        std::printf("managed_instructions=%llu managed_frames=%s\n",
+                    (unsigned long long)machine.managedRuntime()->instructions(),
+                    machine.managedRuntime()->faulted() ? "faulted" : "ok");
+    }
     std::printf("finished=%d faulted=%d exit=%u instructions=%llu error=%s\n",
                 (int)machine.finished(), (int)machine.faulted(),
                 machine.exitCode(),
@@ -153,14 +167,21 @@ int main(int argc, char** argv)
 
     if (argc >= 2 && std::strcmp(argv[1], "--headless") == 0) {
         if (argc < 3) {
-            std::fprintf(stderr, "usage: %s --headless <sample.exe> [--net-response <file>]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s --headless <sample.exe> [--net-response <file>]"
+                                 " [--managed-report|--managed-json]\n", argv[0]);
             return 2;
         }
         QString netResponse;
-        for (int i = 3; i + 1 < argc; i++)
-            if (std::strcmp(argv[i], "--net-response") == 0)
-                netResponse = QString::fromLocal8Bit(argv[i + 1]);
-        return runHeadless(QString::fromLocal8Bit(argv[2]), netResponse);
+        int reportMode = 0;
+        for (int i = 3; i < argc; i++) {
+            if (std::strcmp(argv[i], "--net-response") == 0 && i + 1 < argc)
+                netResponse = QString::fromLocal8Bit(argv[++i]);
+            else if (std::strcmp(argv[i], "--managed-report") == 0)
+                reportMode = 1;
+            else if (std::strcmp(argv[i], "--managed-json") == 0)
+                reportMode = 2;
+        }
+        return runHeadless(QString::fromLocal8Bit(argv[2]), netResponse, reportMode);
     }
 
     if (stdioMode) {
